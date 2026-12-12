@@ -1,0 +1,22 @@
+# 編譯產物
+build-output/
+build/
+esp32_grok_face/build/
+*.bin
+*.elf
+*.map
+*.o
+*.a
+
+# 系統 / 編輯器
+.DS_Store
+Thumbs.db
+*.swp
+.vscode/
+.idea/
+
+# 機密（保險用）
+.env
+*.pem
+*.key
+secrets.*
