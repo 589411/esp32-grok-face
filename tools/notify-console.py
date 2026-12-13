@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Grok Face LAN Notification Console + Callback Receiver (stdlib only, Python 3.9+).
 
-用法：  python3 tools/notify-console.py [--board 192.168.1.124] [--port 8767]
+用法：  python3 tools/notify-console.py [--board grokface.local] [--port 8767]
 開啟：  http://localhost:8767/
 
 功能：
@@ -19,14 +19,14 @@
   webhook URL：環境變數 GROKBOT_WEBHOOK_URL，否則 <腳本目錄>/.webhook-url，否則 /tmp/grokface-console/.webhook-url
   secret      ：環境變數 GROKBOT_WEBHOOK_SECRET_FILE 指定的檔案，否則 <腳本目錄>/.webhook-secret，
                 否則 /tmp/grokface-console/.webhook-secret
-  板子位址    ：--board > 環境變數 GROKFACE_HOST > 192.168.1.124
+  板子位址    ：--board > 環境變數 GROKFACE_HOST > grokface.local
 註：板子的內建字型只有 ASCII（英數、符號），中文會變成 ?。
 """
 import argparse, collections, hashlib, hmac, json, os, re, socket, threading, time, unicodedata, urllib.request, urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 LOCK = threading.Lock()
-STATE = {"board": "192.168.1.124", "events": [], "online": None, "last_seq": None, "board_info": {}}
+STATE = {"board": "grokface.local", "events": [], "online": None, "last_seq": None, "board_info": {}}
 FORWARDED = set()   # 已轉發（或已視為處理）的 seq；一律在 LOCK 保護下存取
 PORT = 8767
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -463,7 +463,7 @@ def main():
     ap.add_argument("--port", type=int, default=8767)
     a = ap.parse_args()
     PORT = a.port
-    board = a.board or os.environ.get("GROKFACE_HOST") or "192.168.1.124"
+    board = a.board or os.environ.get("GROKFACE_HOST") or "grokface.local"
     STATE["board"] = board
     add_event("info", "通知台啟動，板子 = %s" % board)
     poll_once()   # 啟動時同步讀一次，建立基準（舊 ack 不轉發）

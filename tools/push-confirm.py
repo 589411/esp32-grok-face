@@ -3,7 +3,7 @@
 
 用法：
   python3 tools/push-confirm.py --kind confirm --title "..." --sub "..." [--id ...] [--icon ...]
-                                [--console http://127.0.0.1:8767] [--board 192.168.1.124]
+                                [--console http://127.0.0.1:8767] [--board grokface.local]
 
 流程：先 POST <console>/api/confirm（由通知台處理 ASCII 轉換、記原文、轉發 webhook）；
       連不到通知台時降級為直接 POST http://<board>/notify（同樣做 ASCII 轉換，cb 指向本機 :8767/callback）。
@@ -103,7 +103,7 @@ def main():
     ap.add_argument("--id", default=None)
     ap.add_argument("--icon", default=None)
     ap.add_argument("--console", default="http://127.0.0.1:8767")
-    ap.add_argument("--board", default="192.168.1.124")
+    ap.add_argument("--board", default="grokface.local")
     ap.add_argument("--port", type=int, default=8767, help="降級直送時 cb 使用的本機通知台埠")
     a = ap.parse_args()
     kind = norm_kind(a.kind)
