@@ -22,6 +22,7 @@
 #define LOAD_GLCD
 #define LOAD_FONT2
 #define LOAD_FONT4
+#define LOAD_FONT6
 #define SMOOTH_FONT
 
 #define SPI_FREQUENCY       40000000

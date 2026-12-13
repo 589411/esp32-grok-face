@@ -1,7 +1,12 @@
 /*
-  esp32_grok_face.ino
+  esp32_grok_face.ino  (v2)
   NodeMCU-32S + Waveshare 1.28" 圓形觸控螢幕（GC9A01 240x240 SPI + CST816S I2C 觸控，位址 0x15）
-  Grok Bot 風格動畫雙眼 + 觸控互動 + 任務確認模式示範 + Serial 測試指令
+
+  v2 功能：
+    - 個性：單點笑眼、連點害羞、2 分鐘沒理就打瞌睡、上下滑切換心情、長按示範通知
+    - 左右滑切 3 頁：Face / NTP 時鐘 / 圓框番茄鐘
+    - 通知確認浮層：圖示 + 簡短英文 + OK / Hold 兩顆按鈕
+    - 非阻塞 Wi-Fi、SoftAP 設定頁、區網 HTTP API（http://grokface.local）、Serial 指令
 
   接線：
     VCC -> 3V3       GND -> GND
@@ -9,14 +14,23 @@
     LCD_CS -> GPIO5  LCD_DC -> GPIO16  LCD_RST -> GPIO17  LCD_BL -> GPIO4
     TP_SDA -> GPIO21 TP_SCL -> GPIO22  TP_INT -> GPIO27   TP_RST -> GPIO33
 
-  需要函式庫：TFT_eSPI 2.5.x。
-  TFT_eSPI 設定放在同一個資料夾的 tft_setup.h（TFT_eSPI 會自動讀取），不必修改函式庫全域設定。
+  記憶體重點：8-bit 全螢幕 sprite（58 KB）一定要在 Wi-Fi 啟動之前配置，
+  否則 Wi-Fi 會把 heap 切碎，之後就拿不到連續 58 KB。
+  Wi-Fi SSID / 密碼只存在晶片 NVS（Preferences "grokface"），不會寫進程式碼。
 */
 
 #include <Arduino.h>
 #include <Wire.h>
 #include <SPI.h>
 #include <TFT_eSPI.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <ESPmDNS.h>
+#include <Preferences.h>
+#include <HTTPClient.h>
+#include <time.h>
+#include <sys/time.h>
+#include "grok_types.h"
 
 // ------------------------------------------------------------------ 腳位
 static const uint8_t PIN_TP_SDA = 21;
@@ -25,90 +39,106 @@ static const uint8_t PIN_TP_INT = 27;
 static const uint8_t PIN_TP_RST = 33;
 static const uint8_t CST816S_ADDR = 0x15;
 
+// 若實機左右滑方向和預期相反，把這個改成 true
+static const bool SWIPE_INVERT_X = false;
+
 // ------------------------------------------------------------------ 顏色（RGB565）
-static const uint16_t C_BG      = 0x0000;  // 純黑背景
-static const uint16_t C_EYE     = 0xFFFF;  // 白色眼睛
-static const uint16_t C_GLOW1   = 0x18E3;  // 外圈柔光
-static const uint16_t C_GLOW2   = 0x4A69;  // 內圈柔光
-static const uint16_t C_ACCENT  = 0x5D9F;  // 愛心上的小亮點
-static const uint16_t C_GREEN   = 0x2E66;  // 確認綠
-static const uint16_t C_HINT    = 0x8410;  // 提示文字灰
+#define RGB(r, g, b) ((uint16_t)((((r) & 0xF8) << 8) | (((g) & 0xFC) << 3) | ((b) >> 3)))
+static const uint16_t C_BG      = 0x0000;
+static const uint16_t C_EYE     = 0xFFFF;
+static const uint16_t C_GLOW1   = 0x18E3;
+static const uint16_t C_GLOW2   = 0x4A69;
+static const uint16_t C_ACCENT  = 0x5D9F;
+static const uint16_t C_GREEN   = RGB(40, 200, 70);
+static const uint16_t C_BTN_OK  = RGB(30, 165, 60);
+static const uint16_t C_AMBER   = RGB(255, 176, 30);
+static const uint16_t C_BTN_HLD = RGB(215, 120, 0);
+static const uint16_t C_HINT    = 0x8410;
+static const uint16_t C_TOMATO  = RGB(255, 99, 71);
+static const uint16_t C_CYAN    = RGB(70, 220, 255);
 
 // ------------------------------------------------------------------ 顯示與畫布
 TFT_eSPI tft = TFT_eSPI();
 TFT_eSprite canvas = TFT_eSprite(&tft);
+RenderMode renderMode = RENDER_SPRITE_8;
 
-enum RenderMode : uint8_t { RENDER_SPRITE_16, RENDER_SPRITE_8, RENDER_DIRECT };
-RenderMode renderMode = RENDER_SPRITE_16;
+// ------------------------------------------------------------------ 表情
 
-// ------------------------------------------------------------------ 表情與模式
-enum Expr : uint8_t {
-  EX_IDLE,       // 待機
-  EX_HAPPY,      // 開心笑眼 ^ ^
-  EX_SURPRISE,   // 驚訝（圓大眼）
-  EX_CURIOUS,    // 好奇（一眼大一眼小、歪頭感）
-  EX_LOVE,       // 愛心眼
-  EX_SQUINT,     // 俏皮瞇眼
-  EX_SLEEPY,     // 愛睏（半閉眼）
-  EX_LOOK,       // 朝滑動方向看
-  EX_WINK        // 俏皮單眼眨
-};
-
-enum Mode : uint8_t { MODE_FACE, MODE_TASK, MODE_CONFIRM };
-Mode mode = MODE_FACE;
 
 Expr expr = EX_IDLE;
-uint32_t exprUntil = 0;     // 0 = 不自動結束
-bool serialHold = false;    // Serial 指定的表情保持住
+uint32_t exprUntil = 0;
+bool serialHold = false;
+EyeShape curL, curR, tgtL, tgtR;
+float blushLv = 0;
 
-struct EyeShape {
-  float w, h;    // 寬、高
-  float r;       // 圓角半徑
-  float dx, dy;  // 相對預設位置位移
-  uint8_t kind;  // 0 = 膠囊, 1 = 笑眼弧, 2 = 愛心
-  float lid;     // 0..1 上眼皮下壓比例（愛睏）
-};
+uint32_t nextBlinkAt = 0, blinkEndAt = 0, blinkGapEndAt = 0, nextGazeAt = 0, nextQuirkAt = 0, quirkEndAt = 0;
+bool blinking = false, blinkGap = false, quirkActive = false;
+uint8_t blinkLeft = 0;
+float gazeX = 0, gazeY = 0;
 
-EyeShape curL, curR;   // 目前顯示（平滑插值）
-EyeShape tgtL, tgtR;   // 目標
-
-// 待機行為排程
-uint32_t nextBlinkAt = 0;
-uint32_t blinkEndAt = 0;
-bool blinking = false;
-uint8_t blinkLeft = 0;        // 還要再眨幾下
-bool blinkGap = false;
-uint32_t blinkGapEndAt = 0;
-uint32_t nextGazeAt = 0;
-uint32_t nextQuirkAt = 0;
-bool quirkActive = false;
-uint32_t quirkEndAt = 0;
-float gazeX = 0, gazeY = 0;   // 待機視線
-float lookX = 0, lookY = 0;   // 滑動方向視線
-
-uint32_t confirmStart = 0;
-bool okPressedVisual = false;
-uint32_t okPressedUntil = 0;
-
-// ------------------------------------------------------------------ 小工具
 static inline float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 static inline float lerpf(float a, float b, float t) { return a + (b - a) * t; }
 
-// ------------------------------------------------------------------ CST816S 觸控（只用 Wire.h）
+// ------------------------------------------------------------------ 頁面、浮層、番茄鐘狀態
+uint8_t page = 0;                       // 0 Face, 1 Clock, 2 Pomodoro
+static const uint32_t SLEEP_MS = 120000;
+static const uint32_t ACK_MS = 1500;
+uint32_t lastActivity = 0;
+
+Notif notif;
+OvState ov = OV_NONE;
+uint8_t ackAnim = 0;                    // 1 OK, 2 Hold
+uint32_t ackStart = 0;
+AckRec lastAck = { "", "none", 0 };
+uint32_t ackSeq = 0;
+bool cbPending = false;
+String cbUrl, cbBody;
+int lastCbCode = 0;
+
+uint32_t pomoDurMs = 25UL * 60UL * 1000UL;   // 設定的時長（預設 25 分鐘）
+PomoState pomo = P_IDLE;
+bool pomoEditing = false;
+int pomoEditMin = 25;
+uint32_t pomoEnd = 0, pomoRemain = 25UL * 60UL * 1000UL;
+uint32_t celebrateStart = 0, celebrateUntil = 0;
+uint32_t pomoGuardUntil = 0;
+static const uint32_t POMO_GUARD_MS = 700;
+
+uint32_t tapTimes[4] = {0, 0, 0, 0};
+uint8_t moodCycleIdx = 0;
+
+// ------------------------------------------------------------------ Wi-Fi / Web 狀態
+Preferences prefs;
+WebServer server(80);
+String staSsid, staPass, defaultCb;
+bool staWanted = false, online = false, apOn = false, serverStarted = false, mdnsUp = false;
+uint32_t staBeginAt = 0, lastWifiTick = 0, applyWifiAt = 0;
+String lineBuf;
+
+// ------------------------------------------------------------------ 前置宣告
+void showNotif(const String &taskId, IconKind icon, const String &title, const String &sub,
+               Expr mood, bool requireAck, uint32_t durationMs, const String &cb);
+void clearNotif();
+void ackNotif(bool ok);
+void apStart();
+void apStop();
+void wifiStartSta();
+void wifiClear();
+void printStatus();
+void setExpr(Expr e, uint32_t durationMs, bool hold = false);
+
+// ================================================================== CST816S 觸控（只用 Wire.h）
 volatile bool tpIrqFlag = false;
 void IRAM_ATTR onTouchIrq() { tpIrqFlag = true; }
 
-bool tpPresent = false;
-bool tpTouching = false;
-bool tpWasTouching = false;
-uint32_t tpDownAt = 0;
-uint32_t tpLastSeenAt = 0;
+bool tpPresent = false, tpTouching = false, tpWasTouching = false, tpLongFired = false;
+bool tpReleaseCand = false;       // 讀到「沒有手指」，但還在確認是不是真的放開
+uint32_t tpReleaseAt = 0;
+static const uint32_t TP_RELEASE_CONFIRM_MS = 60;   // 放開確認時間：期間手指又出現就視為同一次觸控
+uint32_t tpDownAt = 0, tpLastSeenAt = 0, tpLastPollAt = 0;
 int16_t tpStartX = 0, tpStartY = 0, tpLastX = 0, tpLastY = 0;
 uint8_t tpGestureSeen = 0;
-bool tpLongFired = false;
-uint32_t tpLastPollAt = 0;
 
-enum TouchEvent : uint8_t { TE_NONE, TE_TAP, TE_SWIPE_L, TE_SWIPE_R, TE_SWIPE_U, TE_SWIPE_D, TE_LONG };
 TouchEvent pendingTouch = TE_NONE;
 int16_t pendingTapX = 0, pendingTapY = 0;
 
@@ -131,43 +161,39 @@ bool cstWrite(uint8_t reg, uint8_t val) {
 
 void cstInit() {
   pinMode(PIN_TP_RST, OUTPUT);
-  digitalWrite(PIN_TP_RST, LOW);      // 拉低至少 10ms
+  digitalWrite(PIN_TP_RST, LOW);
   delay(20);
   digitalWrite(PIN_TP_RST, HIGH);
-  delay(60);                          // 再等至少 50ms
+  delay(60);
 
   Wire.begin(PIN_TP_SDA, PIN_TP_SCL, 400000);
   uint8_t id = 0;
   tpPresent = cstRead(0xA7, &id, 1);
   Serial.printf("[touch] CST816S %s (chip id 0x%02X)\n", tpPresent ? "OK" : "no ACK", id);
-  // 關閉自動休眠（暫存器 0xFE DisAutoSleep），失敗也沒關係，仍可靠 INT 中斷讀取
-  cstWrite(0xFE, 0x01);
+  cstWrite(0xFE, 0x01);   // 關閉自動休眠，失敗也沒關係
 
   pinMode(PIN_TP_INT, INPUT_PULLUP);
   attachInterrupt(digitalPinToInterrupt(PIN_TP_INT), onTouchIrq, FALLING);
 }
 
-void emitTouch(uint8_t e) {
-  if (pendingTouch == TE_NONE) pendingTouch = (TouchEvent)e;
-}
+void emitTouch(TouchEvent e) { if (pendingTouch == TE_NONE) pendingTouch = e; }
 
 void finishTouch(uint32_t now) {
   int16_t dx = tpLastX - tpStartX;
   int16_t dy = tpLastY - tpStartY;
   uint32_t dur = now - tpDownAt;
   Serial.printf("[touch] release gesture=0x%02X dx=%d dy=%d dur=%lu\n", tpGestureSeen, dx, dy, (unsigned long)dur);
+  if (tpLongFired) return;
 
-  if (tpLongFired) return;  // 長按已處理
-  if (tpGestureSeen == 0x0C || (dur >= 800 && abs(dx) < 20 && abs(dy) < 20)) {
+  int16_t adx = abs(dx), ady = abs(dy);
+  if (tpGestureSeen == 0x0C || (dur >= 800 && adx < 20 && ady < 20)) {
     emitTouch(TE_LONG);
-  } else if (tpGestureSeen >= 0x01 && tpGestureSeen <= 0x04) {
-    // 晶片回報：0x01 上滑、0x02 下滑、0x03 左滑、0x04 右滑
+  } else if (adx >= 30 || ady >= 30) {
+    if (adx > ady) emitTouch(dx > 0 ? TE_SWIPE_R : TE_SWIPE_L);
+    else           emitTouch(dy > 0 ? TE_SWIPE_D : TE_SWIPE_U);
+  } else if (tpGestureSeen >= 0x01 && tpGestureSeen <= 0x04 && (adx >= 18 || ady >= 18)) {
     emitTouch(tpGestureSeen == 0x01 ? TE_SWIPE_U : tpGestureSeen == 0x02 ? TE_SWIPE_D :
               tpGestureSeen == 0x03 ? TE_SWIPE_L : TE_SWIPE_R);
-  } else if (abs(dx) >= 40 || abs(dy) >= 40) {
-    // 晶片沒辨識 → 用起點終點座標差判斷
-    if (abs(dx) > abs(dy)) emitTouch(dx > 0 ? TE_SWIPE_R : TE_SWIPE_L);
-    else                   emitTouch(dy > 0 ? TE_SWIPE_D : TE_SWIPE_U);
   } else {
     pendingTapX = tpLastX;
     pendingTapY = tpLastY;
@@ -184,7 +210,6 @@ void touchPoll() {
   interrupts();
 
   bool intLow = (digitalRead(PIN_TP_INT) == LOW);
-  // 觸控中每 20ms 也讀一次，補捉放開
   bool periodic = tpTouching && (now - tpLastPollAt >= 20);
   if (!(irq || intLow || periodic)) return;
   tpLastPollAt = now;
@@ -203,31 +228,38 @@ void touchPoll() {
         tpGestureSeen = 0;
         tpLongFired = false;
       }
+      tpReleaseCand = false;            // 手指又出現：剛剛的「放開」是雜訊／空檔
       tpLastX = x; tpLastY = y;
       tpLastSeenAt = now;
       if (gesture != 0 && gesture != 0x05) tpGestureSeen = gesture;
       else if (gesture == 0x05 && tpGestureSeen == 0) tpGestureSeen = gesture;
-      // 按住不動超過 800ms → 長按
-      if (!tpLongFired && now - tpDownAt >= 800 &&
-          abs(tpLastX - tpStartX) < 20 && abs(tpLastY - tpStartY) < 20) {
-        tpLongFired = true;
-        emitTouch(TE_LONG);
-      }
     } else if (tpTouching) {
       if (gesture != 0) tpGestureSeen = gesture;
-      tpTouching = false;
+      if (!tpReleaseCand) { tpReleaseCand = true; tpReleaseAt = now; }
     }
-  } else if (tpTouching && now - tpLastSeenAt > 150) {
-    // 放開後晶片休眠、讀不到 → 視為放開
-    tpTouching = false;
+  } else {
+    // 放開後晶片可能休眠、讀不到 → 也當作可能放開
+    if (tpTouching && !tpReleaseCand && now - tpLastSeenAt > 40) { tpReleaseCand = true; tpReleaseAt = tpLastSeenAt; }
+  }
+
+  // 觸控中定期補讀，才能確認放開（晶片休眠時 INT 不會再通知）
+  if (tpTouching) {
+    if (tpReleaseCand && now - tpReleaseAt >= TP_RELEASE_CONFIRM_MS) {
+      tpTouching = false;
+      tpReleaseCand = false;
+    } else if (!tpLongFired && !tpReleaseCand && now - tpDownAt >= 800 &&
+               abs(tpLastX - tpStartX) < 20 && abs(tpLastY - tpStartY) < 20) {
+      tpLongFired = true;
+      emitTouch(TE_LONG);
+    }
   }
 
   if (tpWasTouching && !tpTouching) finishTouch(now);
   tpWasTouching = tpTouching;
 }
 
-// ------------------------------------------------------------------ 表情目標
-void setExpr(Expr e, uint32_t durationMs, bool hold = false) {
+// ================================================================== 表情引擎
+void setExpr(Expr e, uint32_t durationMs, bool hold) {
   expr = e;
   exprUntil = durationMs ? millis() + durationMs : 0;
   serialHold = hold;
@@ -236,13 +268,12 @@ void setExpr(Expr e, uint32_t durationMs, bool hold = false) {
 }
 
 void baseCapsule(EyeShape &s) {
-  s.w = 46; s.h = 68; s.r = 23; s.dx = 0; s.dy = 0; s.kind = 0; s.lid = 0;
+  s.w = 46; s.h = 68; s.r = 23; s.dx = 0; s.dy = 0; s.kind = 0; s.lid = 0; s.brow = 0;
 }
 
 void computeTargets() {
   baseCapsule(tgtL);
   baseCapsule(tgtR);
-
   switch (expr) {
     case EX_IDLE:
       tgtL.dx = tgtR.dx = gazeX;
@@ -253,6 +284,11 @@ void computeTargets() {
       tgtL.kind = tgtR.kind = 1;
       tgtL.w = tgtR.w = 56; tgtL.h = tgtR.h = 36;
       break;
+    case EX_SHY:
+      tgtL.kind = tgtR.kind = 1;
+      tgtL.w = tgtR.w = 50; tgtL.h = tgtR.h = 34;
+      tgtL.dy = tgtR.dy = -4;
+      break;
     case EX_SURPRISE:
       tgtL.w = tgtR.w = 62; tgtL.h = tgtR.h = 62; tgtL.r = tgtR.r = 31;
       break;
@@ -261,6 +297,11 @@ void computeTargets() {
       tgtR.w = 40; tgtR.h = 54; tgtR.r = 20;
       tgtL.dy = -5; tgtR.dy = 5;
       tgtL.dx = tgtR.dx = 8;
+      break;
+    case EX_FOCUSED:
+      tgtL.w = tgtR.w = 54; tgtL.h = tgtR.h = 38; tgtL.r = tgtR.r = 11;
+      tgtL.brow = tgtR.brow = 1;
+      tgtL.dy = tgtR.dy = 4;
       break;
     case EX_LOVE:
       tgtL.kind = tgtR.kind = 2;
@@ -273,32 +314,10 @@ void computeTargets() {
       tgtL.h = tgtR.h = 44; tgtL.lid = tgtR.lid = 0.5f;
       tgtL.dy = tgtR.dy = 8;
       break;
-    case EX_LOOK:
-      tgtL.dx = tgtR.dx = lookX;
-      tgtL.dy = tgtR.dy = lookY;
-      if (lookY < 0) {            // 往上看：驚訝的圓大眼
-        tgtL.w = tgtR.w = 60; tgtL.h = tgtR.h = 60; tgtL.r = tgtR.r = 30;
-      } else if (lookY > 0) {     // 往下看：好奇，一眼大一眼小
-        tgtL.w = 52; tgtL.h = 76; tgtL.r = 26;
-        tgtR.w = 44; tgtR.h = 62; tgtR.r = 22;
-      } else {                    // 左右看：眼睛稍微睜大，好奇
-        tgtL.w = tgtR.w = 52; tgtL.h = tgtR.h = 76; tgtL.r = tgtR.r = 26;
-      }
-      break;
     case EX_WINK:
       tgtL.h = 6; tgtL.r = 3;
       tgtR.w = 50; tgtR.h = 72;
       break;
-  }
-
-  // 任務模式：上半部縮小版雙眼，往下看按鈕
-  if (mode == MODE_TASK) {
-    tgtL.w *= 0.62f; tgtR.w *= 0.62f;
-    tgtL.h *= 0.62f; tgtR.h *= 0.62f;
-    tgtL.r *= 0.62f; tgtR.r *= 0.62f;
-    tgtL.dx *= 0.5f; tgtR.dx *= 0.5f;
-    tgtL.dy = tgtL.dy * 0.5f + 8;
-    tgtR.dy = tgtR.dy * 0.5f + 8;
   }
 }
 
@@ -308,29 +327,29 @@ void smoothEyes() {
   EyeShape *t[2] = { &tgtL, &tgtR };
   for (int i = 0; i < 2; i++) {
     bool blinkNow = blinking || t[i]->h < 10;
-    float kh = blinkNow ? 0.6f : k;  // 眨眼要快
+    float kh = blinkNow ? 0.6f : k;
     c[i]->w = lerpf(c[i]->w, t[i]->w, k);
     c[i]->h = lerpf(c[i]->h, t[i]->h, kh);
     c[i]->r = lerpf(c[i]->r, t[i]->r, k);
     c[i]->dx = lerpf(c[i]->dx, t[i]->dx, 0.22f);
     c[i]->dy = lerpf(c[i]->dy, t[i]->dy, 0.22f);
     c[i]->lid = lerpf(c[i]->lid, t[i]->lid, k);
+    c[i]->brow = t[i]->brow;
     c[i]->kind = t[i]->kind;
   }
+  blushLv = lerpf(blushLv, expr == EX_SHY ? 1.0f : 0.0f, 0.12f);
 }
 
-// 待機：隨機眨眼、視線移動、偶爾俏皮動作
 void idleBehaviour() {
   uint32_t now = millis();
   if (expr != EX_IDLE) return;
 
-  // 眨眼（偶爾連眨兩下）
   if (blinking && now >= blinkEndAt) {
     blinking = false;
     if (blinkLeft > 0) {
       blinkLeft--;
       blinkGap = true;
-      blinkGapEndAt = now + 100;          // 先張開一小段時間再眨第二次
+      blinkGapEndAt = now + 100;
     } else {
       nextBlinkAt = now + random(2200, 6000);
     }
@@ -344,14 +363,13 @@ void idleBehaviour() {
     blinkLeft = (random(0, 5) == 0) ? 1 : 0;
   }
 
-  // 視線
   if (now >= nextGazeAt) {
-    if (random(0, 4) == 0) { gazeX = 0; gazeY = 0; }       // 回正
+    if (random(0, 4) == 0) { gazeX = 0; gazeY = 0; }
     else { gazeX = random(-14, 15); gazeY = random(-8, 9); }
     nextGazeAt = now + random(1200, 3500);
   }
 
-  // 偶爾俏皮：瞇眼 / 好奇 / 眨眼示意
+  if (ov != OV_NONE || page != 0) return;   // 俏皮動作只在 Face 頁
   if (quirkActive && now >= quirkEndAt) {
     quirkActive = false;
     nextQuirkAt = now + random(7000, 15000);
@@ -363,13 +381,45 @@ void idleBehaviour() {
     Expr e = (q == 0) ? EX_SQUINT : (q == 1) ? EX_CURIOUS : EX_WINK;
     uint32_t d = random(1200, 2200);
     setExpr(e, d, false);
+    quirkActive = true;
     quirkEndAt = now + d;
   }
 }
 
-// ------------------------------------------------------------------ 繪圖
-// TFT_eSprite 繼承 TFT_eSPI，兩者共用繪圖 API，所以繪圖函式參數用 TFT_eSPI &
+const char *moodName() {
+  switch (expr) {
+    case EX_IDLE: return "neutral";
+    case EX_HAPPY: return "happy";
+    case EX_SHY: return "shy";
+    case EX_SLEEPY: return "sleepy";
+    case EX_SURPRISE: return "surprised";
+    case EX_CURIOUS: return "curious";
+    case EX_FOCUSED: return "focused";
+    case EX_LOVE: return "love";
+    case EX_SQUINT: return "squint";
+    case EX_WINK: return "wink";
+  }
+  return "neutral";
+}
 
+bool moodFromName(const String &n, Expr &out) {
+  if (n == "neutral" || n == "idle") out = EX_IDLE;
+  else if (n == "happy") out = EX_HAPPY;
+  else if (n == "shy") out = EX_SHY;
+  else if (n == "sleepy") out = EX_SLEEPY;
+  else if (n == "surprised" || n == "surprise") out = EX_SURPRISE;
+  else if (n == "curious") out = EX_CURIOUS;
+  else if (n == "focused") out = EX_FOCUSED;
+  else if (n == "love") out = EX_LOVE;
+  else if (n == "squint") out = EX_SQUINT;
+  else if (n == "wink") out = EX_WINK;
+  else return false;
+  return true;
+}
+
+void touchActivity() { lastActivity = millis(); }
+
+// ================================================================== 繪圖
 void drawHeart(TFT_eSPI &g, int16_t cx, int16_t cy, float w, float h, uint16_t color) {
   int16_t r = (int16_t)(w * 0.26f);
   int16_t topY = cy - (int16_t)(h * 0.18f);
@@ -380,96 +430,431 @@ void drawHeart(TFT_eSPI &g, int16_t cx, int16_t cy, float w, float h, uint16_t c
   g.fillRect(cx - r, topY, 2 * r + 1, r / 2 + 1, color);
 }
 
-void drawEye(TFT_eSPI &g, const EyeShape &e, int16_t baseX, int16_t baseY, bool rightEye) {
-  int16_t cx = baseX + (int16_t)lroundf(e.dx);
-  int16_t cy = baseY + (int16_t)lroundf(e.dy);
-  int16_t w = (int16_t)lroundf(e.w);
-  int16_t h = (int16_t)lroundf(e.h);
+// 角度：0 = 6 點鐘、順時針；180 = 12 點鐘；270 = 3 點鐘
+void drawEye(TFT_eSPI &g, const EyeShape &e, int16_t baseX, int16_t baseY, bool rightEye, float sc) {
+  int16_t cx = baseX + (int16_t)lroundf(e.dx * sc);
+  int16_t cy = baseY + (int16_t)lroundf(e.dy * sc);
+  int16_t w = (int16_t)lroundf(e.w * sc);
+  int16_t h = (int16_t)lroundf(e.h * sc);
   if (w < 2) w = 2;
   if (h < 2) h = 2;
 
   if (e.kind == 1) {
-    // 開心笑眼 ^：角度 0 在 6 點鐘方向、順時針，上半弧約 215°→325°
+    // 開心笑眼 ^：圓弧中心在 12 點鐘方向（180°），左右各 55°
     int16_t rr = w / 2;
-    g.drawSmoothArc(cx, cy + rr / 2, rr + 8, rr - 2, 216, 324, C_GLOW1, C_BG, true);
-    g.drawSmoothArc(cx, cy + rr / 2, rr + 5, rr + 0, 215, 325, C_EYE, C_BG, true);
+    int16_t th = (int16_t)lroundf(6 * sc); if (th < 3) th = 3;
+    int16_t acy = cy + rr / 2 + (int16_t)lroundf(6 * sc);
+    int16_t gl = (int16_t)lroundf(3 * sc) + 1;
+    int16_t gi = rr - (int16_t)lroundf(2 * sc); if (gi < 1) gi = 1;
+    g.drawSmoothArc(cx, acy, rr + th + gl, gi, 127, 233, C_GLOW1, C_BG, true);
+    g.drawSmoothArc(cx, acy, rr + th, rr, 125, 235, C_EYE, C_GLOW1, true);
     return;
   }
   if (e.kind == 2) {
-    drawHeart(g, cx, cy, e.w, e.h, C_EYE);
-    g.fillSmoothCircle(cx + (rightEye ? w / 4 : -w / 4), cy - h / 3, 3, C_ACCENT, C_EYE);
+    drawHeart(g, cx, cy, e.w * sc, e.h * sc, C_EYE);
+    g.fillSmoothCircle(cx + (rightEye ? w / 4 : -w / 4), cy - h / 3, sc < 0.7f ? 2 : 3, C_ACCENT, C_EYE);
     return;
   }
 
-  int16_t r = (int16_t)lroundf(e.r);
+  int16_t r = (int16_t)lroundf(e.r * sc);
   int16_t maxR = (w < h ? w : h) / 2;
   if (r > maxR) r = maxR;
   if (r < 1) r = 1;
+  int16_t g1 = (int16_t)lroundf(5 * sc); if (g1 < 2) g1 = 2;
+  int16_t g2 = (int16_t)lroundf(2 * sc); if (g2 < 1) g2 = 1;
 
-  // 柔和外圈光暈
-  g.fillSmoothRoundRect(cx - w / 2 - 5, cy - h / 2 - 5, w + 10, h + 10, r + 5, C_GLOW1, C_BG);
-  g.fillSmoothRoundRect(cx - w / 2 - 2, cy - h / 2 - 2, w + 4, h + 4, r + 2, C_GLOW2, C_BG);
-  // 主體白色膠囊
+  g.fillSmoothRoundRect(cx - w / 2 - g1, cy - h / 2 - g1, w + 2 * g1, h + 2 * g1, r + g1, C_GLOW1, C_BG);
+  g.fillSmoothRoundRect(cx - w / 2 - g2, cy - h / 2 - g2, w + 2 * g2, h + 2 * g2, r + g2, C_GLOW2, C_GLOW1);
   g.fillSmoothRoundRect(cx - w / 2, cy - h / 2, w, h, r, C_EYE, C_GLOW2);
 
-  // 愛睏：用黑色蓋住上半部當眼皮
   if (e.lid > 0.02f) {
     int16_t cover = (int16_t)lroundf(h * e.lid);
-    g.fillRect(cx - w / 2 - 7, cy - h / 2 - 7, w + 14, cover + 7, C_BG);
+    g.fillRect(cx - w / 2 - g1 - 2, cy - h / 2 - g1 - 2, w + 2 * g1 + 4, cover + g1 + 2, C_BG);
+  }
+  if (e.brow > 0.5f) {
+    float y0 = cy - h / 2 - 11 * sc;
+    float xl = cx - w / 2 - 3 * sc, xr = cx + w / 2 + 3 * sc;
+    float outerY = y0 - 8 * sc, innerY = y0 + 5 * sc;
+    float wd = 5 * sc; if (wd < 2) wd = 2;
+    if (!rightEye) g.drawWideLine(xl, outerY, xr, innerY, wd, C_EYE, C_BG);
+    else           g.drawWideLine(xl, innerY, xr, outerY, wd, C_EYE, C_BG);
   }
 }
 
-// 任務模式 OK 按鈕範圍
-static const int16_t BTN_X = 50, BTN_Y = 142, BTN_W = 140, BTN_H = 58, BTN_R = 29;
-
-void drawTaskUI(TFT_eSPI &g, bool pressed) {
-  g.setTextDatum(MC_DATUM);
-  g.setTextColor(C_HINT, C_BG);
-  g.drawString("Task: confirm?", 120, 116, 2);
-
-  uint16_t fill = pressed ? 0xC618 : C_EYE;
-  g.fillSmoothRoundRect(BTN_X - 3, BTN_Y - 3, BTN_W + 6, BTN_H + 6, BTN_R + 3, 0x39E7, C_BG);
-  g.fillSmoothRoundRect(BTN_X, BTN_Y, BTN_W, BTN_H, BTN_R, fill, 0x39E7);
-  g.setTextColor(C_BG, fill);
-  g.drawString("OK", 120, BTN_Y + BTN_H / 2, 4);
+void drawSparkle(TFT_eSPI &g, int16_t x, int16_t y, int16_t r, uint16_t c) {
+  g.drawWideLine(x - r, y, x + r, y, 2, c, C_BG);
+  g.drawWideLine(x, y - r, x, y + r, 2, c, C_BG);
+  int16_t d = r / 2;
+  g.drawLine(x - d, y - d, x + d, y + d, c);
+  g.drawLine(x - d, y + d, x + d, y - d, c);
 }
 
-void drawConfirm(TFT_eSPI &g) {
-  uint32_t t = millis() - confirmStart;
-  float p = clampf(t / 350.0f, 0.0f, 1.0f);
-  // 綠色圓由小變大（帶一點回彈）
-  float e = 1.0f - (1.0f - p) * (1.0f - p);
-  int16_t rad = 8 + (int16_t)(44 * e);
-  g.fillSmoothCircle(120, 112, rad, C_GREEN, C_BG);
-  if (t > 300) {
-    float q = clampf((t - 300) / 400.0f, 0.0f, 1.0f);
-    float x1 = 94, y1 = 114, x2 = 112, y2 = 132, x3 = 148, y3 = 92;
-    if (q < 0.4f) {
-      float s = q / 0.4f;
-      g.drawWideLine(x1, y1, lerpf(x1, x2, s), lerpf(y1, y2, s), 8, C_EYE, C_GREEN);
+void drawBlush(TFT_eSPI &g, int16_t y) {
+  if (blushLv < 0.06f) return;
+  uint8_t R = (uint8_t)(255 * blushLv), G = (uint8_t)(110 * blushLv), B = (uint8_t)(140 * blushLv);
+  uint16_t col = RGB(R, G, B);
+  uint16_t col2 = RGB((uint8_t)(255 * blushLv), (uint8_t)(150 * blushLv), (uint8_t)(170 * blushLv));
+  const int16_t xs[2] = { 54, 186 };
+  for (int i = 0; i < 2; i++) {
+    g.fillEllipse(xs[i], y, 22, 11, col);
+    g.fillEllipse(xs[i], y - 1, 14, 6, col2);
+  }
+}
+
+void drawZzz(TFT_eSPI &g) {
+  uint32_t t = millis();
+  const char *chars[3] = { "z", "Z", "z" };
+  const uint8_t fonts[3] = { 2, 4, 2 };
+  for (int i = 0; i < 3; i++) {
+    float p = fmodf(t / 3000.0f + i * 0.33f, 1.0f);
+    float a = sinf(p * 3.14159f);
+    int16_t x = 146 + (int16_t)(46 * p);
+    int16_t y = 96 - (int16_t)(54 * p);
+    uint8_t v = (uint8_t)(40 + 190 * a);
+    g.setTextDatum(MC_DATUM);
+    g.setTextColor(RGB(v, v, (uint8_t)(v > 215 ? 255 : v + 40)));
+    g.drawString(chars[i], x, y, fonts[i]);
+  }
+}
+
+void drawConfetti(TFT_eSPI &g) {
+  uint32_t now = millis();
+  float t = (now - celebrateStart) / 1000.0f;
+  const uint16_t pal[6] = { RGB(255, 80, 80), RGB(255, 200, 40), RGB(80, 220, 120), RGB(80, 170, 255), RGB(220, 110, 255), RGB(255, 140, 200) };
+  for (int i = 0; i < 28; i++) {
+    float x = fmodf(i * 47.0f + (i % 5) * 13.0f, 240.0f) + 8.0f * sinf(t * 3.0f + i);
+    float y = fmodf(i * 29.0f + t * (60.0f + (i % 7) * 14.0f), 260.0f) - 10.0f;
+    g.fillRect((int16_t)x, (int16_t)y, 4, 6, pal[i % 6]);
+  }
+  g.setTextDatum(MC_DATUM);
+  g.setTextColor(C_AMBER);
+  g.drawString("DONE!", 120, 190, 4);
+}
+
+void drawWifiDot(TFT_eSPI &g) {
+  uint16_t c;
+  uint32_t t = millis();
+  if (apOn) {
+    float a = 0.5f + 0.5f * sinf(t / 350.0f);
+    c = RGB((uint8_t)(20 + 20 * a), (uint8_t)(60 + 60 * a), (uint8_t)(120 + 135 * a));
+  } else if (online) c = RGB(10, 110, 45);
+  else if (staWanted) c = RGB(95, 65, 0);
+  else c = RGB(34, 34, 34);
+  g.fillSmoothCircle(120, 12, 3, c, C_BG);
+}
+
+void drawPageDots(TFT_eSPI &g) {
+  for (int i = 0; i < 3; i++) {
+    int16_t x = 108 + i * 12;
+    if (i == page) g.fillSmoothCircle(x, 224, 3, C_EYE, C_BG);
+    else           g.fillSmoothCircle(x, 224, 2, RGB(70, 70, 78), C_BG);
+  }
+}
+
+void drawFacePage(TFT_eSPI &g) {
+  drawEye(g, curL, 76, 118, false, 1.0f);
+  drawEye(g, curR, 164, 118, true, 1.0f);
+  drawBlush(g, 164);
+  if (expr == EX_SLEEPY) drawZzz(g);
+  if (expr == EX_SHY) {
+    float s = 0.5f + 0.5f * sinf(millis() / 220.0f);
+    drawSparkle(g, 40, 84, 3 + (int16_t)(3 * s), RGB(255, 190, 215));
+    drawSparkle(g, 202, 76, 3 + (int16_t)(3 * (1 - s)), RGB(255, 190, 215));
+  }
+  if ((int32_t)(celebrateUntil - millis()) > 0) drawConfetti(g);
+  drawWifiDot(g);
+}
+
+// ---------------------------------------------------------------- 時鐘頁
+const char *WDAY[7] = { "SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT" };
+
+bool getTimeValid(struct tm &t, int32_t *usec) {
+  struct timeval tv;
+  gettimeofday(&tv, nullptr);
+  if (tv.tv_sec < 1700000000L) return false;
+  time_t n = tv.tv_sec;
+  localtime_r(&n, &t);
+  if (usec) *usec = tv.tv_usec;
+  return true;
+}
+
+void drawBezelTrack(TFT_eSPI &g, uint16_t col) {
+  g.drawSmoothArc(120, 120, 119, 114, 0, 360, col, C_BG, false);
+}
+
+void drawClockPage(TFT_eSPI &g) {
+  struct tm t;
+  int32_t us = 0;
+  bool valid = getTimeValid(t, &us);
+  g.setTextDatum(MC_DATUM);
+  drawBezelTrack(g, RGB(14, 20, 32));
+  if (valid) {
+    float ang = (t.tm_sec + us / 1000000.0f) * 6.0f;
+    if (ang < 2.0f) ang = 2.0f;
+    if (ang > 357.0f) ang = 357.0f;
+    uint32_t endA = (uint32_t)(180.0f + ang) % 360;
+    g.drawSmoothArc(120, 120, 119, 111, 180, endA, RGB(0, 70, 100), RGB(14, 20, 32), true);
+    g.drawSmoothArc(120, 120, 118, 114, 180, endA, C_CYAN, RGB(0, 70, 100), true);
+    char hm[8];
+    snprintf(hm, sizeof(hm), "%02d:%02d", t.tm_hour, t.tm_min);
+    g.setTextColor(C_EYE, C_BG);
+    g.drawString(hm, 120, 108, 6);
+    char dt[16];
+    snprintf(dt, sizeof(dt), "%s %02d/%02d", WDAY[t.tm_wday % 7], t.tm_mon + 1, t.tm_mday);
+    g.setTextColor(RGB(140, 170, 210), C_BG);
+    g.drawString(dt, 120, 164, 4);
+    if (!online) {
+      g.setTextColor(RGB(120, 90, 20), C_BG);
+      g.drawString(apOn ? "AP GrokFace-Setup" : "OFFLINE  HOLD FOR WIFI", 120, 190, 2);
+    }
+  } else {
+    g.setTextColor(RGB(70, 76, 90), C_BG);
+    g.drawString("--:--", 120, 104, 6);
+    if (online || staWanted) {
+      g.setTextColor(C_CYAN, C_BG);
+      g.drawString("SYNCING...", 120, 156, 4);
     } else {
-      float s = (q - 0.4f) / 0.6f;
-      g.drawWideLine(x1, y1, x2, y2, 8, C_EYE, C_GREEN);
-      g.drawWideLine(x2, y2, lerpf(x2, x3, s), lerpf(y2, y3, s), 8, C_EYE, C_GREEN);
+      g.setTextColor(C_AMBER, C_BG);
+      g.drawString("OFFLINE", 120, 156, 4);
+    }
+    g.setTextColor(RGB(140, 140, 150), C_BG);
+    if (apOn) {
+      g.drawString("AP: GrokFace-Setup", 120, 186, 2);
+      g.drawString("192.168.4.1", 120, 204, 2);
+    } else if (!online) {
+      g.drawString("HOLD FOR WIFI", 120, 186, 2);
     }
   }
-  if (t > 700) {
-    g.setTextDatum(MC_DATUM);
-    g.setTextColor(C_HINT, C_BG);
-    g.drawString("Done", 120, 190, 4);
+}
+
+// ---------------------------------------------------------------- 番茄鐘頁
+uint32_t pomoRemainingMs() {
+  if (pomo == P_RUN) {
+    int32_t d = (int32_t)(pomoEnd - millis());
+    return d > 0 ? (uint32_t)d : 0;
+  }
+  return pomoRemain;
+}
+
+void drawPomoEdit(TFT_eSPI &g) {
+  g.setTextDatum(MC_DATUM);
+  g.setTextColor(C_AMBER, C_BG);
+  g.drawString("SET TIME", 120, 44, 4);
+
+  // - / + 圓形按鈕
+  g.fillSmoothCircle(50, 116, 26, RGB(40, 44, 56), C_BG);
+  g.fillSmoothCircle(190, 116, 26, RGB(40, 44, 56), C_BG);
+  g.fillSmoothRoundRect(36, 112, 28, 8, 4, C_EYE, RGB(40, 44, 56));
+  g.fillSmoothRoundRect(176, 112, 28, 8, 4, C_EYE, RGB(40, 44, 56));
+  g.fillSmoothRoundRect(186, 102, 8, 28, 4, C_EYE, RGB(40, 44, 56));
+
+  char buf[8];
+  snprintf(buf, sizeof(buf), "%dm", pomoEditMin);
+  g.setTextColor(C_EYE, C_BG);
+  g.drawString(buf, 120, 116, 6);
+
+  // 底部藥丸按鈕：Reset（琥珀）/ Done（綠）
+  g.fillSmoothRoundRect(38, 160, 78, 42, 21, C_BTN_HLD, C_BG);
+  g.fillSmoothRoundRect(124, 160, 78, 42, 21, C_BTN_OK, C_BG);
+  g.setTextColor(C_EYE);
+  g.drawString("Reset", 77, 181, 4);
+  g.drawString("Done", 163, 181, 4);
+}
+
+void drawPomoPage(TFT_eSPI &g) {
+  if (pomoEditing) { drawPomoEdit(g); return; }
+  uint32_t rem = pomoRemainingMs();
+  float frac = clampf(rem / (float)pomoDurMs, 0.0f, 1.0f);
+  uint16_t col = C_TOMATO;
+  const char *label = "WORK";
+  const char *hint = "TAP START  HOLD SET";
+  if (pomo == P_RUN) hint = "TAP TO PAUSE";
+  if (pomo == P_PAUSE) {
+    label = "PAUSED"; hint = "TAP RESUME  HOLD SET";
+    col = ((millis() / 500) & 1) ? C_AMBER : RGB(150, 100, 20);
+  }
+  if (pomo == P_DONE) { label = "DONE"; hint = "TAP TO RESET"; col = C_GREEN; }
+
+  drawBezelTrack(g, RGB(32, 18, 16));
+  if (frac > 0.995f) {
+    g.drawSmoothArc(120, 120, 119, 111, 0, 360, RGB(90, 30, 20), C_BG, false);
+    g.drawSmoothArc(120, 120, 118, 114, 0, 360, col, RGB(90, 30, 20), false);
+  } else if (frac > 0.004f) {
+    uint32_t endA = (uint32_t)(180.0f + 360.0f * frac) % 360;
+    if (endA == 180) endA = 181;
+    g.drawSmoothArc(120, 120, 119, 111, 180, endA, RGB(90, 30, 20), RGB(32, 18, 16), true);
+    g.drawSmoothArc(120, 120, 118, 114, 180, endA, col, RGB(90, 30, 20), true);
+  }
+  uint32_t sec = (rem + 999) / 1000;
+  char mmss[8];
+  snprintf(mmss, sizeof(mmss), "%02u:%02u", (unsigned)(sec / 60), (unsigned)(sec % 60));
+  g.setTextDatum(MC_DATUM);
+  g.setTextColor(col, C_BG);
+  g.drawString(label, 120, 62, 4);
+  g.setTextColor(C_EYE, C_BG);
+  g.drawString(mmss, 120, 120, 6);
+  g.setTextColor(RGB(140, 140, 150), C_BG);
+  g.drawString(hint, 120, 176, 2);
+}
+
+// ---------------------------------------------------------------- 通知圖示（向量圖形）
+void drawIcon(TFT_eSPI &g, IconKind ic, int16_t cx, int16_t cy) {
+  switch (ic) {
+    case IC_BELL: {
+      uint16_t c = C_AMBER;
+      g.fillSmoothCircle(cx, cy - 3, 11, c, C_BG);
+      g.fillTriangle(cx - 11, cy - 2, cx + 11, cy - 2, cx - 17, cy + 10, c);
+      g.fillTriangle(cx + 11, cy - 2, cx + 17, cy + 10, cx - 17, cy + 10, c);
+      g.fillSmoothRoundRect(cx - 19, cy + 9, 38, 6, 3, c, C_BG);
+      g.fillSmoothCircle(cx, cy + 19, 4, c, C_BG);
+      g.fillSmoothCircle(cx, cy - 15, 2, c, C_BG);
+      break;
+    }
+    case IC_CHECK:
+      g.fillSmoothCircle(cx, cy, 21, C_GREEN, C_BG);
+      g.drawWideLine(cx - 10, cy + 1, cx - 3, cy + 9, 5, C_EYE, C_GREEN);
+      g.drawWideLine(cx - 3, cy + 9, cx + 11, cy - 8, 5, C_EYE, C_GREEN);
+      break;
+    case IC_ALERT: {
+      uint16_t y = RGB(255, 200, 0);
+      g.fillTriangle(cx, cy - 21, cx - 22, cy + 16, cx + 22, cy + 16, y);
+      g.fillSmoothCircle(cx - 20, cy + 14, 3, y, C_BG);
+      g.fillSmoothCircle(cx + 20, cy + 14, 3, y, C_BG);
+      g.fillSmoothRoundRect(cx - 2, cy - 9, 5, 15, 2, C_BG, y);
+      g.fillSmoothCircle(cx, cy + 11, 3, C_BG, y);
+      break;
+    }
+    case IC_MAIL: {
+      uint16_t body = RGB(228, 234, 245);
+      g.fillSmoothRoundRect(cx - 21, cy - 14, 42, 28, 5, body, C_BG);
+      uint16_t ln = RGB(70, 90, 140);
+      g.drawWideLine(cx - 18, cy - 10, cx, cy + 3, 3, ln, body);
+      g.drawWideLine(cx + 18, cy - 10, cx, cy + 3, 3, ln, body);
+      break;
+    }
+    case IC_ROCKET: {
+      uint16_t body = RGB(228, 234, 245), red = RGB(255, 80, 60);
+      g.fillTriangle(cx - 7, cy + 2, cx - 17, cy + 17, cx - 7, cy + 12, red);
+      g.fillTriangle(cx + 7, cy + 2, cx + 17, cy + 17, cx + 7, cy + 12, red);
+      g.fillTriangle(cx - 4, cy + 13, cx + 4, cy + 13, cx, cy + 24, RGB(255, 165, 0));
+      g.fillSmoothRoundRect(cx - 8, cy - 18, 16, 32, 8, body, C_BG);
+      g.fillTriangle(cx - 8, cy - 9, cx + 8, cy - 9, cx, cy - 25, red);
+      g.fillSmoothCircle(cx, cy - 3, 4, RGB(60, 160, 255), body);
+      break;
+    }
+    case IC_BOT: {
+      uint16_t head = RGB(150, 200, 255);
+      g.drawWideLine(cx, cy - 10, cx, cy - 17, 2, head, C_BG);
+      g.fillSmoothCircle(cx, cy - 19, 3, RGB(255, 90, 90), C_BG);
+      g.fillRect(cx - 22, cy - 1, 5, 10, head);
+      g.fillRect(cx + 18, cy - 1, 5, 10, head);
+      g.fillSmoothRoundRect(cx - 18, cy - 11, 36, 30, 8, head, C_BG);
+      g.fillSmoothCircle(cx - 7, cy + 2, 4, C_BG, head);
+      g.fillSmoothCircle(cx + 7, cy + 2, 4, C_BG, head);
+      g.drawWideLine(cx - 6, cy + 12, cx + 6, cy + 12, 2, C_BG, head);
+      break;
+    }
+  }
+}
+
+// ---------------------------------------------------------------- 通知浮層（所有元素都在 r<=112 內切圓）
+void drawNotif(TFT_eSPI &g) {
+  bool ack = notif.requireAck;
+  int16_t topY = ack ? 50 : 62;
+  drawEye(g, curL, 62, topY + 2, false, 0.42f);
+  drawEye(g, curR, 178, topY + 2, true, 0.42f);
+  drawIcon(g, notif.icon, 120, topY);
+
+  bool hasSub = notif.sub.length() > 0;
+  int16_t ty1, ty2 = 0, sy = 0;
+  if (ack) {
+    if (notif.nLines == 2) { ty1 = 92; ty2 = 118; sy = 142; }
+    else                   { ty1 = hasSub ? 102 : 114; sy = 128; }
+  } else {
+    if (notif.nLines == 2) { ty1 = 122; ty2 = 148; sy = 172; }
+    else                   { ty1 = hasSub ? 128 : 140; sy = 156; }
+  }
+  g.setTextDatum(MC_DATUM);
+  g.setTextColor(C_EYE, C_BG);
+  g.drawString(notif.lines[0], 120, ty1, 4);
+  if (notif.nLines == 2) g.drawString(notif.lines[1], 120, ty2, 4);
+  if (hasSub) {
+    g.setTextColor(RGB(150, 160, 180), C_BG);
+    g.drawString(notif.sub, 120, sy, 2);
+  }
+  if (ack) {
+    g.fillSmoothRoundRect(38, 152, 78, 44, 22, C_BTN_OK, C_BG);
+    g.fillSmoothRoundRect(124, 152, 78, 44, 22, C_BTN_HLD, C_BG);
+    g.setTextColor(C_EYE);
+    g.drawString("OK", 77, 175, 4);
+    g.drawString("Hold", 163, 175, 4);
+  } else {
+    g.setTextColor(RGB(90, 90, 100), C_BG);
+    g.drawString("TAP TO DISMISS", 120, 196, 2);
+  }
+}
+
+void drawAck(TFT_eSPI &g) {
+  uint32_t t = millis() - ackStart;
+  EyeShape e;
+  baseCapsule(e);
+  if (ackAnim == 1) {
+    e.kind = 1; e.w = 56; e.h = 36;
+    drawEye(g, e, 78, 40, false, 0.6f);
+    drawEye(g, e, 162, 40, true, 0.6f);
+    float p = clampf(t / 350.0f, 0.0f, 1.0f);
+    float ez = 1.0f - (1.0f - p) * (1.0f - p);
+    int16_t rad = 8 + (int16_t)(42 * ez);
+    g.fillSmoothCircle(120, 116, rad, C_GREEN, C_BG);
+    if (t > 250) {
+      float q = clampf((t - 250) / 400.0f, 0.0f, 1.0f);
+      float x1 = 98, y1 = 118, x2 = 113, y2 = 134, x3 = 146, y3 = 98;
+      if (q < 0.4f) {
+        float s = q / 0.4f;
+        g.drawWideLine(x1, y1, lerpf(x1, x2, s), lerpf(y1, y2, s), 8, C_EYE, C_GREEN);
+      } else {
+        float s = (q - 0.4f) / 0.6f;
+        g.drawWideLine(x1, y1, x2, y2, 8, C_EYE, C_GREEN);
+        g.drawWideLine(x2, y2, lerpf(x2, x3, s), lerpf(y2, y3, s), 8, C_EYE, C_GREEN);
+      }
+    }
+    if (t > 500) {
+      g.setTextDatum(MC_DATUM);
+      g.setTextColor(C_EYE, C_BG);
+      g.drawString("OK", 120, 184, 4);
+    }
+  } else {
+    e.w = 52; e.h = 12; e.r = 6; e.dx = 6; e.dy = -4;
+    drawEye(g, e, 78, 40, false, 0.6f);
+    drawEye(g, e, 162, 40, true, 0.6f);
+    float p = clampf(t / 300.0f, 0.0f, 1.0f);
+    int16_t rad = 8 + (int16_t)(42 * p);
+    g.fillSmoothCircle(120, 116, rad, C_AMBER, C_BG);
+    if (t > 200) {
+      g.fillSmoothRoundRect(104, 96, 12, 40, 4, C_EYE, C_AMBER);
+      g.fillSmoothRoundRect(124, 96, 12, 40, 4, C_EYE, C_AMBER);
+    }
+    if (t > 400) {
+      g.setTextDatum(MC_DATUM);
+      g.setTextColor(C_EYE, C_BG);
+      g.drawString("HOLD", 120, 178, 4);
+      int ph = (t / 250) % 3;
+      for (int i = 0; i < 3; i++)
+        g.fillSmoothCircle(108 + i * 12, 202, i <= ph ? 3 : 2, i <= ph ? C_AMBER : RGB(80, 60, 20), C_BG);
+    }
   }
 }
 
 void drawScene(TFT_eSPI &g) {
   g.fillRect(0, 0, 240, 240, C_BG);
-  if (mode == MODE_CONFIRM) {
-    drawConfirm(g);
-    return;
+  if (ov == OV_ACK) { drawAck(g); return; }
+  if (ov == OV_SHOW) { drawNotif(g); return; }
+  switch (page) {
+    case 0: drawFacePage(g); break;
+    case 1: drawClockPage(g); break;
+    default: drawPomoPage(g); break;
   }
-  int16_t eyeY = (mode == MODE_TASK) ? 66 : 118;
-  drawEye(g, curL, 76, eyeY, false);
-  drawEye(g, curR, 164, eyeY, true);
-  if (mode == MODE_TASK) drawTaskUI(g, okPressedVisual);
+  drawPageDots(g);
 }
 
 void render() {
@@ -481,20 +866,14 @@ void render() {
   }
 }
 
+// 8-bit 全螢幕 sprite（58 KB）：必須在 Wi-Fi 啟動前配置
 bool setupCanvas() {
   Serial.printf("[mem] free heap %u, largest block %u\n",
                 (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
-  canvas.setColorDepth(16);
-  if (canvas.createSprite(240, 240) != nullptr && canvas.created()) {
-    renderMode = RENDER_SPRITE_16;
-    Serial.println("[gfx] 16-bit full-screen sprite (115 KB)");
-    return true;
-  }
-  canvas.deleteSprite();
   canvas.setColorDepth(8);
   if (canvas.createSprite(240, 240) != nullptr && canvas.created()) {
     renderMode = RENDER_SPRITE_8;
-    Serial.println("[gfx] 8-bit full-screen sprite (58 KB)");
+    Serial.println("[gfx] 8-bit full-screen sprite (58 KB) allocated BEFORE Wi-Fi");
     return true;
   }
   canvas.deleteSprite();
@@ -503,121 +882,874 @@ bool setupCanvas() {
   return false;
 }
 
-// ------------------------------------------------------------------ 互動邏輯
-static const uint32_t CONFIRM_MS = 1800;
-
-void enterTaskMode() {
-  mode = MODE_TASK;
-  setExpr(EX_IDLE, 0);
-  Serial.println("[mode] TASK");
+// ================================================================== 通知邏輯
+bool iconFromName(const String &n, IconKind &out) {
+  if (n == "bell") out = IC_BELL;
+  else if (n == "check") out = IC_CHECK;
+  else if (n == "alert") out = IC_ALERT;
+  else if (n == "mail") out = IC_MAIL;
+  else if (n == "rocket") out = IC_ROCKET;
+  else if (n == "bot") out = IC_BOT;
+  else return false;
+  return true;
 }
 
-void leaveToFace() {
-  mode = MODE_FACE;
-  setExpr(EX_IDLE, 0);
-  nextQuirkAt = millis() + random(6000, 12000);
-  Serial.println("[mode] FACE");
+const char *iconName(IconKind k) {
+  switch (k) {
+    case IC_BELL: return "bell"; case IC_CHECK: return "check"; case IC_ALERT: return "alert";
+    case IC_MAIL: return "mail"; case IC_ROCKET: return "rocket"; case IC_BOT: return "bot";
+  }
+  return "bell";
 }
 
-void confirmOk() {
-  mode = MODE_CONFIRM;
-  confirmStart = millis();
-  Serial.println("[mode] CONFIRM");
-}
-
-bool inOkButton(int16_t x, int16_t y) {
-  // 放寬一點好按；圓螢幕下半部都可以算
-  return (x >= BTN_X - 15 && x <= BTN_X + BTN_W + 15 && y >= BTN_Y - 12 && y <= BTN_Y + BTN_H + 20);
-}
-
-void handleTouch(uint8_t e) {
-  if (e == TE_NONE) return;
-  if (mode == MODE_CONFIRM) return;  // 確認動畫期間忽略觸控
-
-  if (mode == MODE_TASK) {
-    if (e == TE_TAP) {
-      Serial.printf("[touch] tap at %d,%d\n", pendingTapX, pendingTapY);
-      if (inOkButton(pendingTapX, pendingTapY)) {
-        okPressedVisual = true;
-        okPressedUntil = millis() + 120;
-        confirmOk();
-      }
-    } else if (e == TE_LONG || e == TE_SWIPE_D) {
-      leaveToFace();  // 長按或下滑取消
+// 依像素寬度折行（最多 maxLines 行），多的用 ".." 收尾
+uint8_t wrapText(const String &s, uint8_t font, int maxW, String *lines, uint8_t maxLines) {
+  uint8_t n = 0;
+  String cur = "";
+  bool more = false;
+  int i = 0, len = s.length();
+  while (i < len && !more) {
+    while (i < len && s[i] == ' ') i++;
+    int j = i;
+    while (j < len && s[j] != ' ') j++;
+    String word = s.substring(i, j);
+    i = j;
+    if (word.length() == 0) break;
+    String trial = cur.length() ? cur + " " + word : word;
+    if (tft.textWidth(trial, font) <= maxW) { cur = trial; continue; }
+    if (cur.length()) {
+      if (n >= maxLines) { more = true; break; }
+      lines[n++] = cur; cur = "";
     }
+    while (tft.textWidth(word, font) > maxW && word.length() > 1) {
+      int k = word.length() - 1;
+      while (k > 1 && tft.textWidth(word.substring(0, k), font) > maxW) k--;
+      if (n >= maxLines) { more = true; break; }
+      lines[n++] = word.substring(0, k);
+      word = word.substring(k);
+    }
+    if (more) break;
+    cur = word;
+  }
+  if (!more && cur.length()) {
+    if (n < maxLines) lines[n++] = cur; else more = true;
+  }
+  if (more && n > 0) {
+    String l = lines[n - 1];
+    while (l.length() > 1 && tft.textWidth(l + "..", font) > maxW) l.remove(l.length() - 1);
+    lines[n - 1] = l + "..";
+  }
+  if (n == 0) { lines[0] = ""; n = 1; }
+  return n;
+}
+
+String clipSub(const String &s, int maxW) {
+  String l = s;
+  if (tft.textWidth(l, 2) <= maxW) return l;
+  while (l.length() > 1 && tft.textWidth(l + "..", 2) > maxW) l.remove(l.length() - 1);
+  return l + "..";
+}
+
+void showNotif(const String &taskId, IconKind icon, const String &title, const String &sub,
+               Expr mood, bool requireAck, uint32_t durationMs, const String &cb) {
+  notif.taskId = taskId;
+  notif.title = title;
+  notif.subtitle = sub;
+  notif.icon = icon;
+  notif.mood = mood;
+  notif.requireAck = requireAck;
+  notif.durationMs = durationMs;
+  notif.callbackUrl = cb;
+  notif.startAt = millis();
+  notif.nLines = wrapText(title, 4, 184, notif.lines, 2);
+  notif.sub = clipSub(sub, 176);
+  ov = OV_SHOW;
+  setExpr(mood, 0, true);
+  touchActivity();
+  Serial.printf("[notify] taskId=%s icon=%s title=\"%s\" ack=%d\n", taskId.c_str(), iconName(icon), title.c_str(), requireAck);
+}
+
+void clearNotif() {
+  if (ov == OV_NONE) return;
+  ov = OV_NONE;
+  setExpr(EX_IDLE, 0, false);
+  touchActivity();
+  Serial.println("[notify] cleared");
+}
+
+void ackNotif(bool ok) {
+  if (ov != OV_SHOW || !notif.requireAck) return;
+  ov = OV_ACK;
+  ackAnim = ok ? 1 : 2;
+  ackStart = millis();
+  lastAck.taskId = notif.taskId;
+  lastAck.action = ok ? "ok" : "hold";
+  lastAck.seq = ++ackSeq;
+  touchActivity();
+  Serial.printf("[ack] taskId=%s action=%s seq=%u\n", lastAck.taskId.c_str(), lastAck.action, (unsigned)lastAck.seq);
+
+  String url = notif.callbackUrl.length() ? notif.callbackUrl : defaultCb;
+  if (url.length()) {
+    String esc = lastAck.taskId;
+    esc.replace("\\", "\\\\"); esc.replace("\"", "\\\"");
+    cbUrl = url;
+    cbBody = String("{\"taskId\":\"") + esc + "\",\"action\":\"" + lastAck.action + "\",\"seq\":" + lastAck.seq + "}";
+    cbPending = true;
+  }
+}
+
+void doCallback() {
+  cbPending = false;
+  if (!online) { Serial.println("[callback] skipped (offline)"); lastCbCode = -1; return; }
+  if (!cbUrl.startsWith("http://")) { Serial.println("[callback] only http:// supported"); lastCbCode = -2; return; }
+  WiFiClient client;
+  HTTPClient http;
+  http.setConnectTimeout(1500);
+  http.setTimeout(1500);
+  http.setReuse(false);
+  if (!http.begin(client, cbUrl)) { lastCbCode = -3; return; }
+  http.addHeader("Content-Type", "application/json");
+  int code = http.POST(cbBody);
+  http.end();
+  lastCbCode = code;
+  Serial.printf("[callback] POST -> %d\n", code);
+}
+
+void demoNotify() {
+  showNotif("demo", IC_ROCKET, "PR #12 Ready", "Merge now?", EX_CURIOUS, true, 0, "");
+}
+
+// ================================================================== 番茄鐘
+static const uint32_t POMO_MIN_SEC = 10, POMO_MAX_SEC = 90 * 60;
+
+const char *pomoStateName() {
+  if (pomoEditing) return "editing";
+  return pomo == P_IDLE ? "idle" : pomo == P_RUN ? "running" : pomo == P_PAUSE ? "paused" : "done";
+}
+
+void pomoLog(const char *what) {
+  Serial.printf("[pomo] %s: state=%s duration=%lus remain=%lus\n", what, pomoStateName(),
+                (unsigned long)(pomoDurMs / 1000), (unsigned long)((pomoRemainingMs() + 999) / 1000));
+}
+
+void pomoReset() { pomo = P_IDLE; pomoRemain = pomoDurMs; }
+
+void pomoPlay() {
+  uint32_t now = millis();
+  if (pomo == P_DONE) pomoReset();
+  if (pomo == P_IDLE || pomo == P_PAUSE) { pomo = P_RUN; pomoEnd = now + pomoRemain; }
+  pomoLog("play");
+}
+
+void pomoPause() {
+  if (pomo == P_RUN) { pomoRemain = pomoRemainingMs(); pomo = P_PAUSE; }
+  pomoLog("pause");
+}
+
+void pomoToggle() {
+  if (pomo == P_RUN) pomoPause(); else pomoPlay();
+}
+
+// 設定時長（秒），並把剩餘時間重設為完整時長、回到 idle
+void pomoSetDurationSec(uint32_t sec, bool save) {
+  if (sec < POMO_MIN_SEC) sec = POMO_MIN_SEC;
+  if (sec > POMO_MAX_SEC) sec = POMO_MAX_SEC;
+  pomoDurMs = sec * 1000UL;
+  pomoReset();
+  if (save && sec >= 60 && sec % 60 == 0) prefs.putUInt("pomosec", sec);
+  pomoLog("set");
+}
+
+void pomoEnterEdit() {
+  if (pomo == P_RUN) pomoPause();
+  pomoEditing = true;
+  pomoEditMin = (int)((pomoDurMs + 59999UL) / 60000UL);
+  if (pomoEditMin < 1) pomoEditMin = 1;
+  if (pomoEditMin > 90) pomoEditMin = 90;
+  pomoLog("edit");
+}
+
+void pomoEditStep(int dir) {
+  int m = pomoEditMin;
+  if (dir > 0) m += (m < 10) ? 1 : 5;
+  else         m -= (m <= 10) ? 1 : 5;
+  if (m < 1) m = 1;
+  if (m > 90) m = 90;
+  pomoEditMin = m;
+}
+
+void pomoEditDone() {
+  pomoSetDurationSec((uint32_t)pomoEditMin * 60, true);
+  pomoEditing = false;
+  pomoLog("edit done");
+}
+
+void pomoEditReset() {
+  // 回到 25 分鐘並套用
+  pomoEditMin = 25;
+  pomoSetDurationSec(25 * 60, true);
+  pomoLog("edit reset 25m");
+}
+
+void pomoFinished() {
+  uint32_t now = millis();
+  pomo = P_DONE;
+  pomoRemain = 0;
+  pomoEditing = false;
+  page = 0;
+  celebrateStart = now;
+  celebrateUntil = now + 5000;
+  setExpr(EX_HAPPY, 5000, false);
+  touchActivity();
+  Serial.println("[pomo] DONE -> face celebrate");
+}
+
+// ================================================================== 手勢處理
+void wakeUp() {
+  setExpr(EX_SURPRISE, 650, false);
+  blinkLeft = 1;
+  nextBlinkAt = millis() + 700;
+}
+
+void changePage(int dir) {
+  if (SWIPE_INVERT_X) dir = -dir;
+  page = (uint8_t)((page + 3 + dir) % 3);
+  Serial.printf("[page] %u\n", page);
+}
+
+void handleOverlayTouch(TouchEvent e) {
+  uint32_t now = millis();
+  if (!notif.requireAck) {
+    if (e == TE_TAP || e == TE_LONG) clearNotif();
     return;
   }
+  if (e != TE_TAP || now - notif.startAt < 350) return;
+  Serial.printf("[touch] tap at %d,%d\n", pendingTapX, pendingTapY);
+  if (pendingTapY >= 134) ackNotif(pendingTapX < 120);
+}
 
-  switch (e) {
-    case TE_TAP:
-      Serial.printf("[touch] tap at %d,%d\n", pendingTapX, pendingTapY);
-      setExpr(EX_HAPPY, 1500);
-      break;
-    case TE_SWIPE_L: lookX = -22; lookY = 0;  setExpr(EX_LOOK, 1600); Serial.println("[touch] swipe left");  break;
-    case TE_SWIPE_R: lookX =  22; lookY = 0;  setExpr(EX_LOOK, 1600); Serial.println("[touch] swipe right"); break;
-    case TE_SWIPE_U: lookX = 0;  lookY = -16; setExpr(EX_LOOK, 1600); Serial.println("[touch] swipe up"); break;
-    case TE_SWIPE_D: lookX = 0;  lookY =  16; setExpr(EX_LOOK, 1600); Serial.println("[touch] swipe down"); break;
-    case TE_LONG:    Serial.println("[touch] long press"); enterTaskMode(); break;
-    default: break;
+void handleTouch(TouchEvent e) {
+  if (e == TE_NONE) return;
+  touchActivity();
+  if (ov == OV_ACK) return;
+  if (ov == OV_SHOW) { handleOverlayTouch(e); return; }
+
+  if (page == 0 && expr == EX_SLEEPY) {
+    wakeUp();
+    Serial.println("[touch] wake");
+    if (e == TE_TAP || e == TE_LONG) return;
   }
-}
+  if ((e == TE_SWIPE_L || e == TE_SWIPE_R) && !(page == 2 && pomoEditing)) {
+    changePage(e == TE_SWIPE_L ? +1 : -1); return;
+  }
 
-void printHelp() {
-  Serial.println(F("Serial 指令：1=平常待機  2=開心  3=驚訝  4=愛心  5=愛睏  6=好奇  7=瞇眼  8=眨眼示意"));
-  Serial.println(F("            t=切換任務模式  o=在任務模式按 OK  h=說明"));
-}
-
-void handleSerial() {
-  while (Serial.available()) {
-    char c = (char)Serial.read();
-    switch (c) {
-      case '1': leaveToFace(); break;
-      case '2': if (mode != MODE_FACE) leaveToFace(); setExpr(EX_HAPPY, 0, true); break;
-      case '3': if (mode != MODE_FACE) leaveToFace(); setExpr(EX_SURPRISE, 0, true); break;
-      case '4': if (mode != MODE_FACE) leaveToFace(); setExpr(EX_LOVE, 0, true); break;
-      case '5': if (mode != MODE_FACE) leaveToFace(); setExpr(EX_SLEEPY, 0, true); break;
-      case '6': if (mode != MODE_FACE) leaveToFace(); setExpr(EX_CURIOUS, 0, true); break;
-      case '7': if (mode != MODE_FACE) leaveToFace(); setExpr(EX_SQUINT, 0, true); break;
-      case '8': if (mode != MODE_FACE) leaveToFace(); setExpr(EX_WINK, 0, true); break;
-      case 't': case 'T':
-        if (mode == MODE_TASK) leaveToFace(); else enterTaskMode();
+  uint32_t now = millis();
+  switch (page) {
+    case 0:
+      if (e == TE_TAP) {
+        Serial.printf("[touch] tap at %d,%d\n", pendingTapX, pendingTapY);
+        for (int i = 0; i < 3; i++) tapTimes[i] = tapTimes[i + 1];
+        tapTimes[3] = now;
+        int cnt = 0;
+        for (int i = 0; i < 4; i++) if (tapTimes[i] && now - tapTimes[i] <= 2500) cnt++;
+        if (cnt >= 3) {
+          setExpr(EX_SHY, 4000);
+          for (int i = 0; i < 4; i++) tapTimes[i] = 0;
+          Serial.println("[face] shy");
+        } else {
+          setExpr(EX_HAPPY, 1500);
+        }
+      } else if (e == TE_SWIPE_U || e == TE_SWIPE_D) {
+        static const Expr cycle[3] = { EX_SURPRISE, EX_CURIOUS, EX_FOCUSED };
+        moodCycleIdx = (uint8_t)((moodCycleIdx + (e == TE_SWIPE_U ? 1 : 2)) % 3);
+        setExpr(cycle[moodCycleIdx], 3000);
+        Serial.printf("[face] mood %s\n", moodName());
+      } else if (e == TE_LONG) {
+        Serial.println("[touch] long press -> demo notify");
+        demoNotify();
+      }
+      break;
+    case 1:
+      if (e == TE_LONG) {
+        if (online) Serial.println("[clock] online, setup AP not needed (use serial 'ap')");
+        else if (apOn) apStop(); else apStart();
+      }
+      break;
+    case 2:
+      if (pomoEditing) {
+        if (e != TE_TAP) break;
+        int16_t x = pendingTapX, y = pendingTapY;
+        if (y >= 146) {
+          if (x < 120) pomoEditReset(); else pomoEditDone();
+        } else if (y >= 70 && y < 146) {
+          if (x < 86) pomoEditStep(-1);
+          else if (x > 154) pomoEditStep(+1);
+        }
         break;
-      case 'o': case 'O':
-        if (mode == MODE_TASK) confirmOk();
+      }
+      // 觸控抖動保護：同一次觸控若被拆成兩個事件，第二個會在很短時間內出現，這段時間內的重複事件忽略。
+      if ((e == TE_TAP || e == TE_LONG) && pomoGuardUntil && (int32_t)(now - pomoGuardUntil) < 0) {
+        Serial.println("[pomo] ignored duplicate touch");
         break;
-      case 'h': case 'H': case '?': printHelp(); break;
-      default: break;
-    }
+      }
+      if (e == TE_TAP) { pomoToggle(); pomoGuardUntil = now + POMO_GUARD_MS; }
+      else if (e == TE_LONG) { pomoEnterEdit(); pomoGuardUntil = now + POMO_GUARD_MS; }
+      break;
   }
 }
 
 void updateTimers() {
   uint32_t now = millis();
-  if (okPressedVisual && now >= okPressedUntil) okPressedVisual = false;
-
-  if (mode == MODE_CONFIRM) {
-    if (now - confirmStart >= CONFIRM_MS) leaveToFace();
-    return;
+  if (ov == OV_ACK && now - ackStart >= ACK_MS) {
+    ov = OV_NONE;
+    page = 0;
+    if (ackAnim == 1) setExpr(EX_HAPPY, 1200, false); else setExpr(EX_IDLE, 0, false);
+    touchActivity();
+  } else if (ov == OV_SHOW && notif.durationMs && now - notif.startAt >= notif.durationMs) {
+    clearNotif();
   }
+  if (pomo == P_RUN && (int32_t)(now - pomoEnd) >= 0) pomoFinished();
+
   if (expr != EX_IDLE && !serialHold && exprUntil != 0 && now >= exprUntil) {
-    setExpr(EX_IDLE, 0);
+    setExpr(EX_IDLE, 0, false);
     nextQuirkAt = now + random(6000, 12000);
   }
-  if (mode == MODE_FACE) idleBehaviour();
+  if (ov == OV_NONE && page == 0 && expr == EX_IDLE && !serialHold && now - lastActivity >= SLEEP_MS) {
+    setExpr(EX_SLEEPY, 0, false);
+    Serial.println("[face] sleepy (idle 120s)");
+  }
+  idleBehaviour();
 }
 
-// ------------------------------------------------------------------ Arduino
+// ================================================================== 簡易 JSON（固定欄位、零相依）
+int jsonFind(const String &s, const char *key) {
+  int n = s.length(), depth = 0;
+  size_t kl = strlen(key);
+  for (int i = 0; i < n; i++) {
+    char c = s[i];
+    if (c == '{' || c == '[') depth++;
+    else if (c == '}' || c == ']') depth--;
+    else if (c == '"') {
+      int st = i + 1, j = st;
+      while (j < n && s[j] != '"') { if (s[j] == '\\') j++; j++; }
+      if (depth == 1) {
+        int k = j + 1;
+        while (k < n && isspace((unsigned char)s[k])) k++;
+        if (k < n && s[k] == ':') {
+          if ((size_t)(j - st) == kl && strncmp(s.c_str() + st, key, kl) == 0) {
+            k++;
+            while (k < n && isspace((unsigned char)s[k])) k++;
+            return k;
+          }
+        }
+      }
+      i = j;
+    }
+  }
+  return -1;
+}
+
+bool jsonStr(const String &s, const char *key, String &out, size_t maxLen = 80) {
+  int p = jsonFind(s, key);
+  if (p < 0 || p >= (int)s.length() || s[p] != '"') return false;
+  out = "";
+  int n = s.length();
+  for (int i = p + 1; i < n && s[i] != '"'; i++) {
+    unsigned char c = s[i];
+    if (c == '\\' && i + 1 < n) {
+      char d = s[++i];
+      if (d == 'n' || d == 't' || d == 'r') c = ' ';
+      else if (d == 'u') {
+        i += 4;
+        c = '?';
+      } else c = d;
+    } else if (c >= 0x80) {
+      while (i + 1 < n && ((unsigned char)s[i + 1] & 0xC0) == 0x80) i++;
+      c = '?';
+    }
+    if (c < 0x20 || c == 0x7F) continue;
+    if (out.length() < maxLen) out += (char)c;
+  }
+  return true;
+}
+
+bool jsonBool(const String &s, const char *key, bool def) {
+  int p = jsonFind(s, key);
+  if (p < 0) return def;
+  if (s.startsWith("true", p)) return true;
+  if (s.startsWith("false", p)) return false;
+  return def;
+}
+
+long jsonInt(const String &s, const char *key, long def) {
+  int p = jsonFind(s, key);
+  if (p < 0) return def;
+  char c = s[p];
+  if (!(c == '-' || (c >= '0' && c <= '9'))) return def;
+  return strtol(s.c_str() + p, nullptr, 10);
+}
+
+String jsonEsc(const String &in) {
+  String o;
+  for (size_t i = 0; i < in.length(); i++) {
+    char c = in[i];
+    if (c == '"' || c == '\\') { o += '\\'; o += c; }
+    else if ((unsigned char)c >= 0x20) o += c;
+  }
+  return o;
+}
+
+// ================================================================== Wi-Fi（非阻塞）
+void startServerIfNeeded() {
+  if (!serverStarted) { server.begin(); serverStarted = true; Serial.println("[web] server started on :80"); }
+}
+
+void stopServerIfIdle() {
+  if (serverStarted && !online && !apOn) { server.stop(); serverStarted = false; }
+}
+
+void onOnline() {
+  Serial.printf("[wifi] connected, IP %s\n", WiFi.localIP().toString().c_str());
+  if (mdnsUp) MDNS.end();
+  mdnsUp = MDNS.begin("grokface");
+  if (mdnsUp) MDNS.addService("http", "tcp", 80);
+  Serial.printf("[mdns] %s\n", mdnsUp ? "http://grokface.local" : "failed");
+  startServerIfNeeded();
+  configTzTime("CST-8", "pool.ntp.org", "time.google.com");
+  Serial.printf("[mem] after wifi up: free heap %u, largest block %u\n",
+                (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
+}
+
+void wifiStartSta() {
+  if (staSsid.length() == 0) return;
+  WiFi.persistent(false);
+  WiFi.mode(apOn ? WIFI_AP_STA : WIFI_STA);
+  WiFi.setHostname("grokface");
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(staSsid.c_str(), staPass.c_str());
+  staWanted = true;
+  staBeginAt = millis();
+  Serial.println("[wifi] connecting (async)...");
+}
+
+void wifiTick() {
+  uint32_t now = millis();
+  if (now - lastWifiTick < 500) return;
+  lastWifiTick = now;
+
+  if (applyWifiAt && (int32_t)(now - applyWifiAt) >= 0) {
+    applyWifiAt = 0;
+    if (apOn) apStop();
+    wifiStartSta();
+  }
+  if (!staWanted) return;
+  bool conn = (WiFi.status() == WL_CONNECTED);
+  if (conn && !online) { online = true; onOnline(); }
+  else if (!conn && online) { online = false; Serial.println("[wifi] lost connection"); }
+  if (!conn && now - staBeginAt > 25000) {
+    WiFi.disconnect();
+    WiFi.begin(staSsid.c_str(), staPass.c_str());
+    staBeginAt = now;
+    Serial.println("[wifi] retry...");
+  }
+}
+
+void apStart() {
+  WiFi.persistent(false);
+  WiFi.mode(staWanted ? WIFI_AP_STA : WIFI_AP);
+  WiFi.softAP("GrokFace-Setup");
+  apOn = true;
+  startServerIfNeeded();
+  Serial.printf("[ap] GrokFace-Setup up, open http://%s/\n", WiFi.softAPIP().toString().c_str());
+  Serial.printf("[mem] after AP+web up: free heap %u, largest block %u\n",
+                (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
+}
+
+void apStop() {
+  WiFi.softAPdisconnect(true);
+  apOn = false;
+  if (staWanted) WiFi.mode(WIFI_STA); else WiFi.mode(WIFI_OFF);
+  stopServerIfIdle();
+  Serial.println("[ap] stopped");
+}
+
+void wifiClear() {
+  prefs.remove("ssid");
+  prefs.remove("pass");
+  staSsid = ""; staPass = "";
+  staWanted = false;
+  online = false;
+  if (mdnsUp) { MDNS.end(); mdnsUp = false; }
+  WiFi.disconnect(true);
+  if (!apOn) { WiFi.mode(WIFI_OFF); }
+  stopServerIfIdle();
+  Serial.println("[wifi] saved Wi-Fi cleared");
+}
+
+void wifiSave(const String &ssid, const String &pass) {
+  staSsid = ssid; staPass = pass;
+  prefs.putString("ssid", ssid);
+  prefs.putString("pass", pass);
+}
+
+// ================================================================== HTTP API
+static const char PAGE_CTRL[] PROGMEM = R"HTML(<!doctype html><html><head><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1"><title>Grok Face</title>
+<style>body{background:#0b0b0f;color:#e8e8ee;font:16px system-ui,sans-serif;margin:0;padding:20px;max-width:520px;margin:auto}
+h1{font-size:20px;font-weight:600}button{background:#1b1d26;color:#e8e8ee;border:1px solid #333847;border-radius:999px;padding:10px 16px;margin:4px;font-size:15px}
+button:active{background:#2b3040}pre{background:#12141b;border-radius:12px;padding:12px;font-size:12px;overflow:auto}a{color:#6cc4ff}</style></head><body>
+<h1>Grok Face</h1><div id=m></div><p><button onclick="n()">Test notification</button><button onclick="c()">Clear</button></p>
+<p>Pomodoro <button onclick="po({action:'play'})">Start</button><button onclick="po({action:'pause'})">Pause</button><button onclick="po({action:'reset'})">Reset</button><button onclick="po({action:'set',minutes:5})">5m</button><button onclick="po({action:'set',minutes:15})">15m</button><button onclick="po({action:'set',minutes:25})">25m</button></p>
+<pre id=s>loading...</pre><p><a href=/wifi>Wi-Fi setup</a> &middot; <a href=/status>/status</a></p>
+<script>
+const M=['happy','shy','sleepy','surprised','curious','focused','neutral'];
+document.getElementById('m').innerHTML=M.map(x=>'<button data-m='+x+'>'+x+'</button>').join('');
+document.getElementById('m').onclick=e=>{const x=e.target.dataset.m;if(x)mood(x)};
+function p(u,b){return fetch(u,{method:'POST',body:JSON.stringify(b||{})}).then(st)}
+function mood(x){p('/mood',{mood:x,durationMs:4000})}
+function n(){p('/notify',{taskId:'web'+Date.now(),icon:'rocket',title:'PR #12 Ready',subtitle:'Merge now?',mood:'curious',requireAck:true})}
+function c(){p('/clear')}
+function po(b){p('/pomodoro',b)}
+function st(){return fetch('/status').then(r=>r.json()).then(j=>{document.getElementById('s').textContent=JSON.stringify(j,null,1)})}
+st();setInterval(st,2000);
+<\/script></body></html>)HTML";
+
+static const char PAGE_WIFI[] PROGMEM = R"HTML(<!doctype html><html><head><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1"><title>Grok Face Wi-Fi</title>
+<style>body{background:#0b0b0f;color:#e8e8ee;font:16px system-ui,sans-serif;padding:20px;max-width:480px;margin:auto}
+input{width:100%;box-sizing:border-box;padding:12px;margin:6px 0 14px;border-radius:10px;border:1px solid #333847;background:#12141b;color:#e8e8ee;font-size:16px}
+button{background:#1e9e45;color:#fff;border:0;border-radius:999px;padding:12px 28px;font-size:16px}</style></head><body>
+<h2>Grok Face Wi-Fi setup</h2><form method=POST action=/wifi>
+<label>Wi-Fi name (SSID)</label><input name=ssid required maxlength=32 autocapitalize=off>
+<label>Password</label><input name=pass type=password maxlength=63>
+<label>Callback URL (optional, http://...)</label><input name=cb maxlength=160 autocapitalize=off>
+<button>Save &amp; connect</button></form></body></html>)HTML";
+
+String statusJson() {
+  String j;
+  j.reserve(640);
+  String ip = online ? WiFi.localIP().toString() : (apOn ? WiFi.softAPIP().toString() : String(""));
+  uint32_t rem = pomoRemainingMs();
+  const char *ps = pomo == P_IDLE ? "idle" : pomo == P_RUN ? "running" : pomo == P_PAUSE ? "paused" : "done";
+  j += "{\"online\":"; j += online ? "true" : "false";
+  j += ",\"ip\":\"" + ip + "\"";
+  j += ",\"mdns\":\"grokface.local\"";
+  j += ",\"apMode\":"; j += apOn ? "true" : "false";
+  j += ",\"page\":" + String(page);
+  j += ",\"mood\":\""; j += moodName(); j += "\"";
+  j += ",\"pomodoro\":{\"state\":\""; j += ps; j += "\",\"running\":"; j += (pomo == P_RUN) ? "true" : "false";
+  j += ",\"remainingSec\":" + String((rem + 999) / 1000);
+  j += ",\"durationSec\":" + String(pomoDurMs / 1000) + ",\"editing\":" + (pomoEditing ? "true" : "false") + "}";
+  if (ov == OV_SHOW)
+    j += ",\"pendingTask\":{\"taskId\":\"" + jsonEsc(notif.taskId) + "\",\"icon\":\"" + iconName(notif.icon) +
+         "\",\"title\":\"" + jsonEsc(notif.title) + "\",\"subtitle\":\"" + jsonEsc(notif.subtitle) +
+         "\",\"requireAck\":" + (notif.requireAck ? "true" : "false") + "}";
+  else j += ",\"pendingTask\":null";
+  j += ",\"lastAck\":{\"taskId\":\"" + jsonEsc(lastAck.taskId) + "\",\"action\":\"" + lastAck.action + "\",\"seq\":" + String(lastAck.seq) + "}";
+  struct tm t;
+  if (getTimeValid(t, nullptr)) {
+    char b[24];
+    strftime(b, sizeof(b), "%Y-%m-%d %H:%M:%S", &t);
+    j += ",\"time\":\""; j += b; j += "\"";
+  } else j += ",\"time\":null";
+  j += ",\"callbackSet\":"; j += defaultCb.length() ? "true" : "false";
+  j += ",\"lastCallbackCode\":" + String(lastCbCode);
+  j += ",\"freeHeap\":" + String(ESP.getFreeHeap());
+  j += ",\"largestBlock\":" + String(ESP.getMaxAllocHeap());
+  j += ",\"uptimeSec\":" + String(millis() / 1000) + "}";
+  return j;
+}
+
+void sendJson(int code, const String &body) {
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(code, "application/json", body);
+}
+
+void sendErr(int code, const char *msg) {
+  sendJson(code, String("{\"ok\":false,\"error\":\"") + msg + "\"}");
+}
+
+bool isApClient() { return apOn && server.client().localIP() == WiFi.softAPIP(); }
+
+void hRoot() {
+  if (isApClient()) server.send_P(200, "text/html", PAGE_WIFI);
+  else server.send_P(200, "text/html", PAGE_CTRL);
+}
+
+void hWifiGet() {
+  if (apOn) server.send_P(200, "text/html", PAGE_WIFI);
+  else server.send(200, "text/html",
+    "<meta name=viewport content='width=device-width,initial-scale=1'><body style='background:#0b0b0f;color:#e8e8ee;font:16px system-ui;padding:20px'>"
+    "Wi-Fi setup is off. Long-press the Clock page on the device (or send <code>ap</code> over Serial) to open the GrokFace-Setup hotspot.</body>");
+}
+
+void hWifiPost() {
+  if (!apOn) { server.send(403, "text/plain", "setup AP is off"); return; }
+  String ssid = server.arg("ssid"), pass = server.arg("pass"), cb = server.arg("cb");
+  ssid.trim();
+  if (ssid.length() == 0 || ssid.length() > 32) { server.send(400, "text/plain", "bad ssid"); return; }
+  wifiSave(ssid, pass);
+  if (cb.length()) {
+    if (cb.startsWith("http://")) { defaultCb = cb; prefs.putString("cburl", cb); }
+  }
+  applyWifiAt = millis() + 1200;
+  server.send(200, "text/html",
+    "<meta name=viewport content='width=device-width,initial-scale=1'><body style='background:#0b0b0f;color:#e8e8ee;font:16px system-ui;padding:20px'>"
+    "Saved. Grok Face is joining your Wi-Fi now. This hotspot will close; then open <b>http://grokface.local</b> on the same network.</body>");
+  Serial.println("[wifi] credentials saved via setup page (hidden)");
+}
+
+void hStatus() { sendJson(200, statusJson()); }
+
+void hMood() {
+  String b = server.arg("plain");
+  String m;
+  Expr e;
+  if (!jsonStr(b, "mood", m) || !moodFromName(m, e)) { sendErr(400, "mood must be happy|shy|sleepy|surprised|curious|focused|neutral"); return; }
+  long d = jsonInt(b, "durationMs", 4000);
+  if (d < 0) d = 0;
+  if (d > 600000) d = 600000;
+  if (ov == OV_NONE) page = 0;
+  touchActivity();
+  if (e == EX_SLEEPY) { setExpr(e, (uint32_t)d, false); }
+  else {
+    setExpr(e, (uint32_t)d, d == 0);
+    if (e == EX_IDLE) { nextBlinkAt = millis() + 500; }
+  }
+  sendJson(200, "{\"ok\":true}");
+}
+
+void hNotify() {
+  String b = server.arg("plain");
+  String taskId, icon, title, sub, mood, cb;
+  if (!jsonStr(b, "title", title) || title.length() == 0) { sendErr(400, "title required"); return; }
+  if (!jsonStr(b, "taskId", taskId) || taskId.length() == 0) taskId = String("t") + millis();
+  IconKind ik = IC_BELL;
+  if (jsonStr(b, "icon", icon) && !iconFromName(icon, ik)) { sendErr(400, "icon must be bell|check|alert|mail|rocket|bot"); return; }
+  jsonStr(b, "subtitle", sub, 60);
+  Expr me = EX_CURIOUS;
+  if (jsonStr(b, "mood", mood) && !moodFromName(mood, me)) { sendErr(400, "bad mood"); return; }
+  bool req = jsonBool(b, "requireAck", true);
+  long d = jsonInt(b, "durationMs", req ? 0 : 5000);
+  if (d < 0) d = 0;
+  if (d > 3600000) d = 3600000;
+  jsonStr(b, "callbackUrl", cb, 160);
+  if (cb.length() && !cb.startsWith("http://")) { sendErr(400, "callbackUrl must start with http://"); return; }
+  if (title.length() > 40) title = title.substring(0, 40);
+  showNotif(taskId, ik, title, sub, me, req, (uint32_t)d, cb);
+  sendJson(200, "{\"ok\":true,\"taskId\":\"" + jsonEsc(taskId) + "\"}");
+}
+
+void hAck() {
+  sendJson(200, "{\"taskId\":\"" + jsonEsc(lastAck.taskId) + "\",\"action\":\"" + lastAck.action + "\",\"seq\":" + String(lastAck.seq) + "}");
+}
+
+String pomoJson() {
+  uint32_t rem = pomoRemainingMs();
+  String j = "{\"ok\":true,\"state\":\"";
+  j += pomoStateName();
+  j += "\",\"durationSec\":" + String(pomoDurMs / 1000);
+  j += ",\"remainingSec\":" + String((rem + 999) / 1000);
+  j += ",\"running\":"; j += (pomo == P_RUN && !pomoEditing) ? "true" : "false";
+  j += ",\"page\":" + String(page) + "}";
+  return j;
+}
+
+void hPomodoro() {
+  String b = server.arg("plain");
+  String action;
+  bool hasAction = jsonStr(b, "action", action);
+  action.toLowerCase();
+  long mins = jsonInt(b, "minutes", -1);
+  long secs = jsonInt(b, "seconds", -1);
+  bool hasDur = (mins >= 0 || secs >= 0);
+  if (!hasAction && !hasDur) { sendErr(400, "action or minutes/seconds required"); return; }
+  if (!hasAction) action = "set";
+  bool isPlay = (action == "play" || action == "start");
+  if (!(isPlay || action == "pause" || action == "toggle" || action == "reset" || action == "set")) {
+    sendErr(400, "action must be set|play|start|pause|toggle|reset"); return;
+  }
+  if (hasDur) {
+    long dur = secs >= 0 ? secs : mins * 60;   // seconds 優先
+    if (dur < (long)POMO_MIN_SEC || dur > (long)POMO_MAX_SEC) { sendErr(400, "duration must be 10..5400 seconds (minutes 1..90)"); return; }
+    pomoEditing = false;
+    pomoSetDurationSec((uint32_t)dur, true);
+  }
+  pomoEditing = false;
+  bool autoStart = jsonBool(b, "autoStart", isPlay);
+  bool switchPage = jsonBool(b, "switchPage", action != "pause" && action != "toggle");
+
+  if (action == "reset") { pomoReset(); pomoLog("reset"); }
+  else if (action == "pause") pomoPause();
+  else if (action == "toggle") pomoToggle();
+  else if (isPlay) {
+    if (hasDur) pomoReset();
+    pomoPlay();
+  } else if (action == "set") {
+    if (autoStart) pomoPlay();
+  }
+  if (switchPage && ov == OV_NONE) page = 2;
+  touchActivity();
+  sendJson(200, pomoJson());
+}
+
+void hClear() {
+  clearNotif();
+  sendJson(200, "{\"ok\":true}");
+}
+
+void hNotFound() { sendErr(404, "not found"); }
+
+void registerRoutes() {
+  server.on("/", HTTP_GET, hRoot);
+  server.on("/wifi", HTTP_GET, hWifiGet);
+  server.on("/wifi", HTTP_POST, hWifiPost);
+  server.on("/status", HTTP_GET, hStatus);
+  server.on("/mood", HTTP_POST, hMood);
+  server.on("/notify", HTTP_POST, hNotify);
+  server.on("/ack", HTTP_GET, hAck);
+  server.on("/pomodoro", HTTP_POST, hPomodoro);
+  server.on("/pomo", HTTP_POST, hPomodoro);
+  server.on("/clear", HTTP_POST, hClear);
+  server.onNotFound(hNotFound);
+}
+
+// ================================================================== Serial 指令
+void printHelp() {
+  Serial.println(F("單鍵：1=待機 2=開心 3=驚訝 4=愛心 5=愛睏 6=好奇 7=瞇眼 8=眨眼 9=害羞 0=專注"));
+  Serial.println(F("      t=示範通知(再按取消) o=OK k=Hold p=下一頁 h=說明"));
+  Serial.println(F("整行：pomo set <min>|play|pause|toggle|reset|edit | wifi <SSID> <PASS> | wifi clear | callback <URL> | callback clear | ap | ip | status"));
+}
+
+void printStatus() {
+  Serial.printf("[status] wifi=%s ap=%s ip=%s mdns=%s saved=%s page=%u mood=%s\n",
+    online ? "online" : (staWanted ? "connecting" : "off"), apOn ? "on" : "off",
+    online ? WiFi.localIP().toString().c_str() : (apOn ? WiFi.softAPIP().toString().c_str() : "-"),
+    mdnsUp ? "grokface.local" : "-", staSsid.length() ? "yes" : "no", page, moodName());
+  struct tm t;
+  if (getTimeValid(t, nullptr)) {
+    char b[24];
+    strftime(b, sizeof(b), "%Y-%m-%d %H:%M:%S", &t);
+    Serial.printf("[status] time=%s (CST-8)\n", b);
+  } else Serial.println("[status] time=not synced");
+  Serial.printf("[status] callback=%s lastCb=%d lastAck=%s/%s/%u\n", defaultCb.length() ? "set" : "none", lastCbCode,
+                lastAck.taskId.c_str(), lastAck.action, (unsigned)lastAck.seq);
+  Serial.printf("[pomo] state=%s duration=%lus remain=%lus page=%u\n", pomoStateName(), (unsigned long)(pomoDurMs / 1000),
+                (unsigned long)((pomoRemainingMs() + 999) / 1000), page);
+  Serial.printf("[status] free heap %u, largest block %u, sprite=%s\n", (unsigned)ESP.getFreeHeap(),
+                (unsigned)ESP.getMaxAllocHeap(), renderMode == RENDER_DIRECT ? "none" : "8-bit");
+}
+
+void toFaceMood(Expr e, bool hold) {
+  if (ov != OV_NONE) clearNotif();
+  page = 0;
+  touchActivity();
+  setExpr(e, 0, hold);
+}
+
+void shortcut(char c) {
+  touchActivity();
+  switch (c) {
+    case '1': toFaceMood(EX_IDLE, false); break;
+    case '2': toFaceMood(EX_HAPPY, true); break;
+    case '3': toFaceMood(EX_SURPRISE, true); break;
+    case '4': toFaceMood(EX_LOVE, true); break;
+    case '5': toFaceMood(EX_SLEEPY, true); break;
+    case '6': toFaceMood(EX_CURIOUS, true); break;
+    case '7': toFaceMood(EX_SQUINT, true); break;
+    case '8': toFaceMood(EX_WINK, true); break;
+    case '9': toFaceMood(EX_SHY, true); break;
+    case '0': toFaceMood(EX_FOCUSED, true); break;
+    case 't': case 'T': if (ov == OV_SHOW) clearNotif(); else if (ov == OV_NONE) demoNotify(); break;
+    case 'o': case 'O': ackNotif(true); break;
+    case 'k': case 'K': ackNotif(false); break;
+    case 'p': case 'P': changePage(+1); break;
+    case 'h': case 'H': case '?': printHelp(); break;
+  }
+}
+
+bool isShortcut(char c) { return strchr("1234567890tToOkKpPhH?", c) != nullptr; }
+
+void handleLine(String line) {
+  line.trim();
+  if (line.length() == 0) return;
+  if (line.length() == 1 && isShortcut(line[0])) { shortcut(line[0]); return; }
+  int sp = line.indexOf(' ');
+  String cmd = sp < 0 ? line : line.substring(0, sp);
+  String arg = sp < 0 ? "" : line.substring(sp + 1);
+  cmd.toLowerCase();
+  arg.trim();
+  touchActivity();
+
+  if (cmd == "wifi") {
+    if (arg == "clear") { wifiClear(); return; }
+    if (arg.length() == 0) { Serial.println(F("用法：wifi <SSID> <PASS> | wifi <SSID> | wifi clear")); return; }
+    int s2 = arg.indexOf(' ');
+    String ssid = s2 < 0 ? arg : arg.substring(0, s2);
+    String pass = s2 < 0 ? "" : arg.substring(s2 + 1);
+    wifiSave(ssid, pass);
+    if (apOn) apStop();
+    wifiStartSta();
+    Serial.printf("[wifi] saved SSID (%u chars), password hidden; connecting\n", (unsigned)ssid.length());
+  } else if (cmd == "callback") {
+    if (arg == "clear") { defaultCb = ""; prefs.remove("cburl"); Serial.println("[callback] cleared"); }
+    else if (arg.startsWith("http://")) { defaultCb = arg; prefs.putString("cburl", arg); Serial.println("[callback] saved"); }
+    else Serial.println(F("callback 只支援 http:// 網址；清除用 callback clear"));
+  } else if (cmd == "ap") {
+    if (apOn) apStop(); else apStart();
+  } else if (cmd == "pomo") {
+    if (arg == "play" || arg == "start") { pomoEditing = false; page = 2; pomoPlay(); }
+    else if (arg == "pause") { pomoPause(); }
+    else if (arg == "toggle") { page = 2; pomoToggle(); }
+    else if (arg == "reset") { pomoEditing = false; pomoReset(); pomoLog("reset"); }
+    else if (arg == "edit") { page = 2; pomoEnterEdit(); }
+    else if (arg.startsWith("set ")) {
+      long m = arg.substring(4).toInt();
+      if (m < 1 || m > 90) Serial.println(F("用法：pomo set <1..90 分鐘>"));
+      else { pomoEditing = false; pomoSetDurationSec((uint32_t)m * 60, true); }
+    } else if (arg == "show") page = 2;
+    else Serial.println(F("用法：pomo set <min> | play | pause | toggle | reset | edit | show"));
+    printStatus();
+  } else if (cmd == "ip" || cmd == "status") {
+    printStatus();
+  } else if (cmd == "help") {
+    printHelp();
+  } else {
+    Serial.println(F("未知指令，輸入 h 看說明"));
+  }
+}
+
+void handleSerial() {
+  while (Serial.available()) {
+    char c = (char)Serial.read();
+    if (c == '\n' || c == '\r') {
+      if (lineBuf.length()) { String l = lineBuf; lineBuf = ""; handleLine(l); }
+      continue;
+    }
+    if (lineBuf.length() == 0 && isShortcut(c) && Serial.available() == 0) { shortcut(c); continue; }
+    if (lineBuf.length() < 200) lineBuf += c;
+  }
+}
+
+// ================================================================== Arduino
 void setup() {
   Serial.begin(115200);
   delay(200);
-  Serial.println("\n=== ESP32 Grok Face ===");
+  Serial.println("\n=== ESP32 Grok Face v2 ===");
+  Serial.printf("[mem] boot: free heap %u, largest block %u\n", (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
 
   tft.init();
   tft.setRotation(0);
   tft.fillScreen(C_BG);
-  setupCanvas();
-
+  setupCanvas();          // 先配置 58 KB sprite，之後才碰 Wi-Fi
   cstInit();
+
+  prefs.begin("grokface", false);
+  uint32_t savedPomo = prefs.getUInt("pomosec", 0);
+  if (savedPomo >= 60 && savedPomo <= POMO_MAX_SEC) { pomoDurMs = savedPomo * 1000UL; pomoRemain = pomoDurMs; }
+  staSsid = prefs.getString("ssid", "");
+  staPass = prefs.getString("pass", "");
+  defaultCb = prefs.getString("cburl", "");
 
   randomSeed(esp_random());
   baseCapsule(curL); baseCapsule(curR);
@@ -626,6 +1758,12 @@ void setup() {
   nextBlinkAt = now + 2000;
   nextGazeAt = now + 1500;
   nextQuirkAt = now + 6000;
+  lastActivity = now;
+
+  registerRoutes();
+  Serial.printf("[mem] before Wi-Fi: free heap %u, largest block %u\n", (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
+  if (staSsid.length()) wifiStartSta(); else Serial.println("[wifi] no saved Wi-Fi (use Serial 'wifi <SSID> <PASS>' or long-press Clock page)");
+  Serial.printf("[mem] after Wi-Fi init: free heap %u, largest block %u\n", (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
   printHelp();
 }
 
@@ -633,18 +1771,22 @@ void loop() {
   static uint32_t lastFrame = 0;
   touchPoll();
   handleSerial();
+  wifiTick();
+  if (serverStarted) server.handleClient();
 
   TouchEvent e = pendingTouch;
   pendingTouch = TE_NONE;
   handleTouch(e);
-
   updateTimers();
 
   uint32_t now = millis();
-  if (now - lastFrame >= 25) {   // 約 40 fps
+  uint32_t interval = (page == 0 || ov != OV_NONE) ? 25 : 100;
+  if (now - lastFrame >= interval) {
     lastFrame = now;
     computeTargets();
     smoothEyes();
     render();
+    if (cbPending) doCallback();
   }
+  delay(1);
 }
