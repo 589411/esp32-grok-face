@@ -1,0 +1,286 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Grok Face 藍牙配網</title>
+<style>
+  :root{color-scheme:dark;--bg:#0b0f17;--card:#141a26;--line:#243049;--fg:#e6ecf7;--mute:#8a97b1;--cyan:#26d0ff;--ok:#3ddc84;--err:#ff6b6b}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.6 -apple-system,"PingFang TC","Noto Sans TC","Microsoft JhengHei",sans-serif;display:flex;justify-content:center;padding:24px 16px 48px}
+  main{width:100%;max-width:480px}
+  h1{font-size:22px;margin:0 0 4px}
+  .sub{color:var(--mute);margin:0 0 20px;font-size:14px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;margin-bottom:14px}
+  .card h2{font-size:15px;margin:0 0 10px;color:var(--cyan)}
+  button{font:inherit;border:0;border-radius:10px;padding:12px 16px;cursor:pointer;color:#04202b;background:var(--cyan);font-weight:600;width:100%}
+  button:disabled{opacity:.4;cursor:not-allowed}
+  button.ghost{background:#222c42;color:var(--fg);font-weight:500}
+  label{display:block;font-size:13px;color:var(--mute);margin:12px 0 4px}
+  input{width:100%;font:inherit;color:var(--fg);background:#0e1420;border:1px solid var(--line);border-radius:10px;padding:11px 12px}
+  input:focus{outline:2px solid var(--cyan);outline-offset:0}
+  .row{display:flex;gap:8px}
+  .row input{flex:1}
+  .row button{width:auto;padding:0 14px}
+  .pill{display:inline-block;padding:2px 10px;border-radius:99px;font-size:13px;background:#222c42;color:var(--mute)}
+  .pill.on{background:#0f3a2a;color:var(--ok)}
+  .pill.bad{background:#3d1a1a;color:var(--err)}
+  #log{font:13px/1.5 ui-monospace,Menlo,monospace;color:var(--mute);white-space:pre-wrap;max-height:160px;overflow:auto;margin:10px 0 0}
+  .warn{color:#ffcf6b;font-size:14px}
+  .done{border-color:#1f6b46}
+  .done a{color:var(--cyan)}
+  ol{padding-left:20px;margin:6px 0}
+  .hide{display:none}
+  #banner{font-size:26px;font-weight:800;line-height:1.35;padding:20px 16px;border-radius:14px;margin-bottom:14px;text-align:center}
+  #banner.ok{background:#0f3a2a;color:#3ddc84;border:3px solid #3ddc84}
+  #banner.bad{background:#5a1414;color:#ffd0d0;border:3px solid #ff6b6b}
+  #banner small{display:block;font-size:15px;font-weight:500;margin-top:6px}
+  #errbox{background:#3d1a1a;border:2px solid var(--err);color:#ffd0d0;border-radius:12px;padding:12px;margin:12px 0 0;font:14px/1.5 ui-monospace,Menlo,monospace;white-space:pre-wrap;word-break:break-all}
+</style>
+</head>
+<body>
+<main>
+  <h1>Grok Face 藍牙配網</h1>
+  <p class="sub">用藍牙把 Wi-Fi 名稱與密碼傳給桌面小機器人，不必再切換到熱點。</p>
+
+  <div id="banner" class="bad">瀏覽器檢查中…</div>
+
+  <div class="card">
+    <h2>步驟 1　連線裝置</h2>
+    <ol style="color:var(--mute);font-size:14px">
+      <li>在 Grok Face 的<b>時鐘頁</b>（第 2 頁）長按螢幕，進入 <b>BLE SETUP</b> 畫面。</li>
+      <li>按下面的按鈕，從清單選 <b>GrokFace</b>。</li>
+    </ol>
+    <button id="btnConnect" type="button">搜尋並連線 GrokFace</button>
+    <button id="btnScanAll" type="button" style="margin-top:8px;background:#263042;color:#cbd5e1;">顯示附近全部藍牙（備援：不過濾）</button>
+    <p style="margin:10px 0 0">狀態：<span id="state" class="pill">尚未連線</span>　裝置回報：<span id="stat" class="pill">—</span></p>
+    <div id="errbox" class="hide"></div>
+  </div>
+
+  <div class="card" id="formCard">
+    <h2>步驟 2　填入 Wi-Fi</h2>
+    <label for="ssid">Wi-Fi 名稱（SSID）</label>
+    <input id="ssid" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="32">
+    <label for="pass">Wi-Fi 密碼</label>
+    <div class="row">
+      <input id="pass" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="63">
+      <button id="btnEye" class="ghost" type="button" aria-label="顯示或隱藏密碼">顯示</button>
+    </div>
+    <label for="cburl">Callback 網址（選填，http:// 開頭）</label>
+    <input id="cburl" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="http://192.168.1.10:8080/ack" maxlength="160">
+    <p style="margin:16px 0 0"><button id="btnSend" disabled>傳送設定並連線</button></p>
+    <p class="sub" style="margin:10px 0 0">密碼只會透過藍牙傳給裝置，不會存在這個網頁或瀏覽器裡。</p>
+  </div>
+
+  <div class="card done hide" id="doneCard">
+    <h2>已儲存，裝置正在重開機</h2>
+    <ol>
+      <li>等 5～15 秒，裝置螢幕會顯示 <b>WIFI OK</b> 與它的 IP。</li>
+      <li>確認你的電腦／手機和它連到同一個 Wi-Fi。</li>
+      <li>開啟 <a href="http://grokface.local/" target="_blank" rel="noopener">http://grokface.local/</a>（打不開就改用螢幕上顯示的 IP）。</li>
+    </ol>
+    <p class="sub" style="margin:8px 0 0">如果螢幕顯示 WIFI FAIL，代表名稱或密碼不對，請回時鐘頁再長按一次重新配網。</p>
+  </div>
+
+  <div class="card"><h2>記錄</h2><div id="log">（尚無）</div></div>
+</main>
+
+<script>
+(function () {
+  'use strict';
+  var SERVICE = '7b4f0001-9c2a-4c8a-8f3d-1a2b3c4d5e6f';
+  var CFG     = '7b4f0002-9c2a-4c8a-8f3d-1a2b3c4d5e6f';
+  var STAT    = '7b4f0003-9c2a-4c8a-8f3d-1a2b3c4d5e6f';
+  var $ = function (id) { return document.getElementById(id); };
+  var dev = null, cfgChar = null, statChar = null, waiter = null, saved = false;
+
+  function log(msg) {
+    var t = new Date().toLocaleTimeString('zh-TW', { hour12: false });
+    var el = $('log');
+    el.textContent = (el.textContent === '（尚無）' ? '' : el.textContent + '\n') + t + '  ' + msg;
+    el.scrollTop = el.scrollHeight;
+  }
+  function setState(text, cls) { var s = $('state'); s.textContent = text; s.className = 'pill' + (cls ? ' ' + cls : ''); }
+  function setStat(text, cls) { var s = $('stat'); s.textContent = text; s.className = 'pill' + (cls ? ' ' + cls : ''); }
+  function bytes(s) { return new TextEncoder().encode(s).length; }
+
+  function errText(e) {
+    if (!e) return '(未知錯誤)';
+    return (e.name || 'Error') + ': ' + (e.message || String(e));
+  }
+  function showErr(where, e) {
+    var t = where + '\n  ' + errText(e);
+    $('errbox').textContent = t;
+    $('errbox').classList.remove('hide');
+    log('錯誤 ' + t.replace(/\n\s*/g, ' -> '));
+  }
+  function clearErr() { $('errbox').classList.add('hide'); $('errbox').textContent = ''; }
+
+  var hasBt = !!(navigator && navigator.bluetooth);
+  var banner = $('banner');
+  if (hasBt) {
+    banner.className = 'ok';
+    banner.innerHTML = '✅ 此瀏覽器支援 Web Bluetooth<small>' + location.href + '<br>isSecureContext=' + window.isSecureContext + ' hasFocus=' + document.hasFocus() + '<br>' + navigator.userAgent + '</small>';
+    log('navigator.bluetooth 可用；' + envInfo().replace(/\n\s*/g, ' | '));
+  } else {
+    banner.className = 'bad';
+    banner.innerHTML = '❌ 此瀏覽器不支援 Web Bluetooth（navigator.bluetooth 不存在）<small>請改用 Google Chrome 開啟 http://localhost:8765/ （Safari、Firefox、iPhone 瀏覽器都不行；isSecureContext=' + window.isSecureContext + '）</small>';
+    log('navigator.bluetooth 不存在；UA=' + navigator.userAgent);
+  }
+  // 診斷：getAvailability()（false = Chrome 程序沒有可用的藍牙）
+  if (hasBt && navigator.bluetooth.getAvailability) {
+    navigator.bluetooth.getAvailability().then(function (ok) {
+      log('navigator.bluetooth.getAvailability() = ' + ok);
+      if (ok) {
+        var small = banner.querySelector('small');
+        if (small) small.innerHTML += '<br>getAvailability()=true';
+      } else {
+        banner.className = 'bad';
+        banner.innerHTML = '❌ Chrome 沒有可用的藍牙：請 Cmd+Q 完全結束 Google Chrome 後重開，並確認 系統設定→隱私權與安全性→藍牙 有勾選<small>getAvailability()=false<br>' + location.href + '</small>';
+      }
+    }, function (e) { log('getAvailability() 失敗：' + errText(e)); });
+  }
+  window.addEventListener('error', function (ev) { showErr('頁面 JS 錯誤', { name: 'ScriptError', message: ev.message + ' @' + ev.lineno }); });
+  window.addEventListener('unhandledrejection', function (ev) { showErr('未處理的 Promise 錯誤', ev.reason); });
+
+  $('btnEye').addEventListener('click', function () {
+    var p = $('pass'), show = p.type === 'password';
+    p.type = show ? 'text' : 'password';
+    this.textContent = show ? '隱藏' : '顯示';
+  });
+
+  function onStat(ev) {
+    var v = new TextDecoder().decode(ev.target.value);
+    log('裝置回報：' + v);
+    if (v === 'SAVED') { setStat('SAVED', 'on'); }
+    else if (v.indexOf('ERROR') === 0) { setStat(v, 'bad'); }
+    else { setStat(v); }
+    if (waiter) { waiter(v); }
+  }
+
+  function onDisconnected() {
+    cfgChar = null; statChar = null;
+    $('btnSend').disabled = true;
+    if (saved) { setState('已中斷（裝置重開機中）', 'on'); }
+    else { setState('已中斷', 'bad'); }
+    log('藍牙已中斷');
+  }
+
+  function envInfo() {
+    return 'isSecureContext=' + window.isSecureContext + '；document.hasFocus()=' + document.hasFocus() +
+      '；inIframe=' + (window.top !== window.self) + '\n  UA=' + navigator.userAgent;
+  }
+
+  function sgHint(ev) {
+    var h = '\n  環境：' + envInfo();
+    if (ev && ev.isTrusted === false) h += '\n  ⚠ 這次 click 的 isTrusted=false（程式模擬的點擊，不是真人點擊），Chrome 一律拒絕。';
+    h += '\n  一步修復：請在「真正的 Google Chrome 分頁」開啟 http://localhost:8765/ （不是 App／IDE／預覽內嵌視窗），先點一下頁面空白處取得焦點，再用滑鼠「親手」點按鈕。';
+    return h;
+  }
+
+  // devPromise 已在 click 處理器第一行同步建立；這裡只做後續處理
+  async function connectAfterDevice(devPromise, label, ev) {
+    var step = 'requestDevice';
+    try {
+      dev = await devPromise;
+      log('選到裝置：' + (dev.name || '(無名稱)') + ' id=' + dev.id);
+      dev.addEventListener('gattserverdisconnected', onDisconnected);
+      setState('連線中…');
+      step = 'gatt.connect';
+      var server = await dev.gatt.connect();
+      step = 'getPrimaryService';
+      var svc = await server.getPrimaryService(SERVICE);
+      step = 'getCharacteristic';
+      cfgChar = await svc.getCharacteristic(CFG);
+      statChar = await svc.getCharacteristic(STAT);
+      step = 'startNotifications';
+      await statChar.startNotifications();
+      statChar.addEventListener('characteristicvaluechanged', onStat);
+      step = 'readValue';
+      var first = await statChar.readValue();
+      setStat(new TextDecoder().decode(first));
+      setState('已連線：' + (dev.name || 'GrokFace'), 'on');
+      $('btnSend').disabled = false;
+      log('已連線，可以填 Wi-Fi 了');
+    } catch (e) {
+      setState('連線失敗（' + step + '）', 'bad');
+      showErr('失敗步驟：' + step, e);
+      if (e && e.name === 'SecurityError' && step === 'requestDevice') {
+        $('errbox').textContent += sgHint(ev);
+        log('SecurityError 診斷：' + envInfo().replace(/\n\s*/g, ' | '));
+      }
+      if (e && e.name === 'NotFoundError' && step === 'requestDevice') {
+        $('errbox').textContent += '\n  提示：選單沒有 GrokFace，或你按了取消。確認板子在 BLE SETUP 畫面；macOS 系統設定→隱私權與安全性→藍牙 已允許 Google Chrome；再試「顯示附近全部藍牙」。';
+        $('errbox').textContent += '\n  若清單完全空白（連其他裝置也沒有）= Chrome 程序沒有藍牙權限，請 Cmd+Q 完全結束 Chrome 重開（授權後必須重開）。';
+      }
+    }
+  }
+
+  function noBt() {
+    return Promise.reject({ name: 'NotSupported', message: 'navigator.bluetooth 不存在。請改用 Google Chrome 開啟 http://localhost:8765/' });
+  }
+  function afterRequest(ev, devPromise, label) {
+    clearErr();
+    saved = false;
+    $('doneCard').classList.add('hide');
+    setState('搜尋中…（請看瀏覽器彈出的選單）');
+    log(label + '：requestDevice（isTrusted=' + ev.isTrusted + '，hasFocus=' + document.hasFocus() + '）');
+    connectAfterDevice(devPromise, label, ev);
+  }
+
+  $('btnConnect').addEventListener('click', function (ev) {
+    var p = hasBt ? navigator.bluetooth.requestDevice({ filters: [{ namePrefix: 'GrokFace' }, { services: [SERVICE] }], optionalServices: [SERVICE] }) : noBt();
+    afterRequest(ev, p, '搜尋並連線 GrokFace');
+  });
+  $('btnScanAll').addEventListener('click', function (ev) {
+    var p = hasBt ? navigator.bluetooth.requestDevice({ acceptAllDevices: true, optionalServices: [SERVICE] }) : noBt();
+    afterRequest(ev, p, '顯示附近全部藍牙');
+  });
+
+  async function writeAll(data) {
+    // 一般 JSON 小於 200 位元組，一次寫完；太長就切 100 位元組一段（裝置端會自己拼起來）
+    var write = function (chunk) {
+      return cfgChar.writeValueWithResponse ? cfgChar.writeValueWithResponse(chunk) : cfgChar.writeValue(chunk);
+    };
+    if (data.length <= 200) { await write(data); return; }
+    for (var i = 0; i < data.length; i += 100) { await write(data.slice(i, i + 100)); }
+  }
+
+  $('btnSend').addEventListener('click', async function () {
+    var ssid = $('ssid').value.trim(), pass = $('pass').value, cb = $('cburl').value.trim();
+    if (!ssid) { log('請先填 Wi-Fi 名稱'); $('ssid').focus(); return; }
+    if (bytes(ssid) > 32) { log('SSID 超過 32 位元組'); return; }
+    if (bytes(pass) > 63) { log('密碼超過 63 位元組'); return; }
+    if (cb && cb.indexOf('http://') !== 0) { log('Callback 網址必須以 http:// 開頭'); return; }
+    if (!cfgChar) { log('尚未連線'); return; }
+    var data = new TextEncoder().encode(JSON.stringify({ ssid: ssid, pass: pass, cburl: cb }));
+    $('btnSend').disabled = true;
+    try {
+      var result = new Promise(function (resolve, reject) {
+        var timer = setTimeout(function () { waiter = null; reject(new Error('等不到裝置回應（逾時 8 秒）')); }, 8000);
+        waiter = function (v) {
+          if (v === 'SAVED' || v.indexOf('ERROR') === 0) { clearTimeout(timer); waiter = null; resolve(v); }
+        };
+      });
+      log('傳送設定中（' + data.length + ' 位元組，密碼不顯示）');
+      await writeAll(data);
+      var r = await result;
+      if (r === 'SAVED') {
+        saved = true;
+        $('doneCard').classList.remove('hide');
+        $('doneCard').scrollIntoView({ behavior: 'smooth', block: 'center' });
+        log('設定已儲存，裝置即將重開機並連上 Wi-Fi');
+      } else {
+        log('裝置拒絕設定：' + r);
+        $('btnSend').disabled = false;
+      }
+    } catch (e) {
+      showErr('傳送失敗', e);
+      $('btnSend').disabled = !cfgChar;
+    }
+  });
+
+})();
+</script>
+</body>
+</html>

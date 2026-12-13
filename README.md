@@ -3,10 +3,11 @@
 Grok Bot 風格的桌面小助理：有個性的表情臉、3 頁可左右滑動的桌面小工具（Face／NTP 時鐘／圓框番茄鐘），
 還有可由 Mac mini／Grok Bot 透過區網推送的「通知＋OK／Hold 確認」浮層。
 
-## 檔案
+## 檔案（另有 tools/ble-setup.html：藍牙配網網頁）
 | 路徑 | 說明 |
 |---|---|
 | `esp32_grok_face/esp32_grok_face.ino` | 主程式（v2） |
+| `tools/ble-setup.html` | 藍牙配網網頁（Web Bluetooth，見下方「藍牙配網」） |
 | `esp32_grok_face/grok_types.h` | enum／struct 型別（Arduino 自動產生函式原型時型別必須先宣告，所以獨立成標頭檔） |
 | `esp32_grok_face/tft_setup.h` | TFT_eSPI 設定（草稿資料夾內會被自動讀取） |
 | `TFT_eSPI_Setup_GC9A01_ESP32.h` | 同上內容的副本 |
@@ -25,12 +26,14 @@ Grok Bot 風格的桌面小助理：有個性的表情臉、3 頁可左右滑動
 ```bash
 arduino-cli core install esp32:esp32@3.3.13
 arduino-cli lib install TFT_eSPI
-./build.sh                       # 編譯（v2：約 1.15 MB / 88% 預設 app 分區，不需換分區表）
+./build.sh                       # 編譯（huge_app 分區：app 上限 3 MB；目前約 1.91 MB / 60%）
 ./build.sh upload /dev/ttyUSB0   # 編譯並燒錄（macOS：/dev/cu.usbserial-XXXX）
 ./build.sh monitor /dev/ttyUSB0
 ```
 只用 ESP32 內建函式庫（WiFi、WebServer、ESPmDNS、Preferences、HTTPClient、time），JSON 為手寫的小型解析器，零額外相依。
-若之後功能變大、空間吃緊，可把 build.sh 的 FQBN 改成 `esp32:esp32:nodemcu-32s:PartitionScheme=huge_app`。
+**分區表：huge_app（app 3 MB、無 OTA）。** BLE＋Wi-Fi 的韌體超過預設 1.31 MB 分區，所以 build.sh 改用 huge_app。NodeMCU-32S 這塊板子的選單裡沒有 PartitionScheme，所以 build.sh 是用 build property 覆寫（等同選 Huge APP）：`--build-property build.partitions=huge_app --build-property upload.maximum_size=3145728`。
+
+NVS 仍在 0x9000（0x5000），位址沒變。**注意：**燒完整的 merged.bin（從 0x0）會清掉已存的 Wi-Fi；只想換韌體又保留 Wi-Fi，就只寫 bootloader 0x1000、partitions 0x8000、boot_app0 0xe000、app 0x10000 這四段（不要寫 0x9000）。
 
 ## 記憶體設計（重點）
 8-bit 全螢幕 sprite（240×240＝57.6 KB）在 `setup()` 一開始、**任何 Wi-Fi 動作之前**配置，確保拿得到連續記憶體，之後 Wi-Fi 才會切碎 heap。
@@ -48,14 +51,20 @@ arduino-cli lib install TFT_eSPI
 - 12 點鐘小圓點＝Wi-Fi 狀態：暗綠＝已連線、藍色呼吸＝設定 AP 模式、暗琥珀＝連線中、暗灰＝離線
 
 **Page 1 時鐘**：自動 NTP（pool.ntp.org、time.google.com，時區 CST-8），大字 HH:MM、日期（SUN 12/13）、外框秒針光弧。
-離線或未同步時顯示 `--:--`、`OFFLINE`／`SYNCING...` 與 `HOLD FOR WIFI`；離線時在這頁長按會開／關 `GrokFace-Setup` 設定 AP。
+離線或未同步時顯示 `--:--`、`OFFLINE`／`SYNCING...` 與 `HOLD FOR BLE`；**在這頁長按（線上、離線都可以）會進入藍牙配網（BLE SETUP）。**
 
-**Page 2 番茄鐘**：預設 25:00 WORK，沿圓形外框的進度弧。點一下開始／暫停（PAUSED），倒數到 00:00 顯示 DONE，自動回到 Face 頁放彩帶慶祝。
+**Page 2 番茄鐘**：預設 25:00 WORK，沿圓形外框的進度弧。倒數到 00:00 顯示 DONE，自動回到 Face 頁放彩帶慶祝。
+
+| 手勢（番茄鐘頁，非修改模式） | 作用 |
+|---|---|
+| 點一下 | 開始／暫停／繼續 |
+| 快速點兩下（兩下間隔約 0.14～0.5 秒） | 直接重設回最新設定的時長（停止），畫面短暫顯示 RESET |
+| 長按約 0.8 秒 | 進入 SET TIME 修改時間模式 |
 
 **番茄鐘修改時間模式（長按約 0.8 秒進入）**
 - 長按進入 SET TIME；若正在倒數會先暫停。修改模式中左右滑不會換頁。
 - 中間大字顯示分鐘（例如 25m），左邊 −、右邊 +：10 分鐘以上每次 ±5 分鐘，10 分鐘以下每次 ±1 分鐘，範圍 1～90 分鐘。
-- 下方左藥丸 Reset：回到 25 分鐘並套用（留在修改模式）。
+- 下方左藥丸 Reset：取消還沒按 Done 的 +/- 調整，還原成最新設定的時長（剩餘時間回到完整時長、停止），並離開修改模式回到番茄鐘頁。不會改成 25 分鐘。
 - 下方右藥丸 Done（綠）：套用選的分鐘數，剩餘時間重設為完整時長，存進 NVS（重開機後保留），回到番茄鐘頁。
 
 ## 通知浮層（最高優先，會中斷任何頁面）
@@ -72,8 +81,30 @@ arduino-cli lib install TFT_eSPI
 - 開機不會卡畫面：有存 Wi-Fi 就非阻塞連線；連上後啟動 mDNS（`http://grokface.local`）、HTTP 伺服器（80）、NTP。沒存 Wi-Fi 就不開 AP、不開 Wi-Fi，省電又安全。
 - 設定方式：
   1. Serial：`wifi <SSID> <PASS>`（立刻存檔並連線）
-  2. 手機：時鐘頁離線時長按（或 Serial `ap`）→ 連 Wi-Fi 熱點 `GrokFace-Setup`（開放、無密碼）→ 開 `http://192.168.4.1/` 填 SSID／密碼／Callback → Save。再長按一次或再送 `ap` 關閉熱點。
+  2. 備援：Serial `ap`→ 連 Wi-Fi 熱點 `GrokFace-Setup`（開放、無密碼）→ 開 `http://192.168.4.1/` 填 SSID／密碼／Callback → Save。再送一次 `ap` 關閉熱點。
 - `POST /wifi`（設定頁表單）只有在 AP 開著時才接受；區網上其他人無法改你的 Wi-Fi。
+
+## 藍牙配網（BLE Wi-Fi provisioning）
+不用切到熱點，直接用藍牙把 Wi-Fi 設定傳給裝置。BLE **只在需要時才啟動**，平常開機不會佔 BLE 記憶體。
+
+1. 在 Mac／Android 用 **Chrome 或 Edge** 開 `tools/ble-setup.html`（單一檔案、不需網路、不需伺服器；直接雙擊或 `open` 即可）。Safari 與 iPhone 不支援 Web Bluetooth。
+2. 在 Grok Face 的**時鐘頁**（第 2 頁）長按螢幕約 0.8 秒 → 進入 `BLE SETUP` 畫面（藍色呼吸藍牙圖示、`Name: GrokFace`）。也可以用 Serial 指令 `ble`。
+3. 網頁按「搜尋並連線 GrokFace」，選 `GrokFace`；連上後裝置畫面會變 `CONNECTED`。
+4. 填 Wi-Fi 名稱、密碼（可按「顯示」檢查）、選填 Callback 網址，按「傳送設定並連線」。
+5. 裝置驗證後存進 NVS，畫面顯示 `WIFI SAVED / REBOOTING...`，約 1 秒後重開機（此時 BLE 已關閉）。
+6. 重開機後自動連上 Wi-Fi，螢幕顯示 3.5 秒 `WIFI OK`＋IP＋`grokface.local`，然後回到表情頁。開 http://grokface.local/ 即可。連不上 60 秒會顯示 `WIFI FAIL`。
+
+離開：按螢幕上的 `Cancel` 或長按，或再送一次 Serial `ble`；離開會重開機，把 BLE 佔用的記憶體還回來。BLE 模式中 Wi-Fi／AP 全部關閉（Serial 的 `wifi`、`ap` 會被擋下，先輸入 `ble` 離開）。`ap` 熱點設定仍保留當備援。
+
+BLE 規格（給自己寫工具用）：裝置名稱 `GrokFace`，MTU 要求 256。
+
+| 項目 | UUID | 屬性 | 內容 |
+|---|---|---|---|
+| Service | `7b4f0001-9c2a-4c8a-8f3d-1a2b3c4d5e6f` | | |
+| Config | `7b4f0002-…` | Write | JSON `{"ssid":"…","pass":"…","cburl":"http://…"}`（≤ 256 位元組，也可分段寫，收到結尾 `}` 才處理）；SSID ≤ 32、密碼 ≤ 63 位元組，支援中文 SSID（UTF-8） |
+| Status | `7b4f0003-…` | Read + Notify | `READY` → `SAVED` 或 `ERROR:EMPTY_SSID` |
+
+安全：只有在你長按進入 BLE 模式的那段時間才會被連線；密碼不會寫進序列埠記錄、程式碼或網頁（網頁也不存 localStorage）。BLE 沒有配對／加密，請在自己身邊、短時間內使用。
 
 ## Serial 指令（115200）
 單鍵（不用換行）：`1`–`8` 心情（1 待機、2 開心、3 驚訝、4 愛心、5 愛睏、6 好奇、7 瞇眼、8 眨眼）、`9` 害羞、`0` 專注、`t` 示範通知（再按取消）、`o` OK、`k` Hold、`p` 下一頁、`h` 說明。

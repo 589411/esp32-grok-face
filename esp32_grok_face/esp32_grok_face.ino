@@ -28,6 +28,10 @@
 #include <ESPmDNS.h>
 #include <Preferences.h>
 #include <HTTPClient.h>
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLEUtils.h>
+#include <BLE2902.h>
 #include <time.h>
 #include <sys/time.h>
 #include "grok_types.h"
@@ -101,8 +105,12 @@ bool pomoEditing = false;
 int pomoEditMin = 25;
 uint32_t pomoEnd = 0, pomoRemain = 25UL * 60UL * 1000UL;
 uint32_t celebrateStart = 0, celebrateUntil = 0;
-uint32_t pomoGuardUntil = 0;
-static const uint32_t POMO_GUARD_MS = 700;
+uint32_t pomoLastTapMs = 0;             // 上一次單點的時間（判斷雙擊）
+uint32_t pomoResetCooldownUntil = 0;     // 重設或離開 SET TIME 後短暫忽略點擊
+uint32_t pomoResetFlashUntil = 0;        // 顯示 RESET 提示到這個時間
+static const uint32_t POMO_DOUBLE_MIN_MS = 140;   // 小於此視為同一次點擊的抖動
+static const uint32_t POMO_DOUBLE_MAX_MS = 500;   // 兩次點擊間隔在此之內算雙擊
+static const uint32_t POMO_COOLDOWN_MS = 500;
 
 uint32_t tapTimes[4] = {0, 0, 0, 0};
 uint8_t moodCycleIdx = 0;
@@ -115,12 +123,33 @@ bool staWanted = false, online = false, apOn = false, serverStarted = false, mdn
 uint32_t staBeginAt = 0, lastWifiTick = 0, applyWifiAt = 0;
 String lineBuf;
 
+// ---- BLE 配網（只在需要時才啟動，平常開機完全不佔 BLE 記憶體）
+#define BLE_SVC_UUID  "7b4f0001-9c2a-4c8a-8f3d-1a2b3c4d5e6f"
+#define BLE_CFG_UUID  "7b4f0002-9c2a-4c8a-8f3d-1a2b3c4d5e6f"   // Write：JSON {"ssid","pass","cburl"}
+#define BLE_STAT_UUID "7b4f0003-9c2a-4c8a-8f3d-1a2b3c4d5e6f"   // Read + Notify：READY / SAVED / ERROR:...
+bool bleMode = false;
+volatile bool bleConnected = false;
+volatile bool bleConfigPending = false;       // 由 BLE 任務設定，loop() 處理
+uint8_t bleUi = 0;                            // 0 等待/已連線, 1 已儲存, 2 錯誤
+uint32_t bleRestartAt = 0, bleErrUntil = 0, bleLastWriteAt = 0;
+char bleBuf[320];
+volatile size_t bleLen = 0;
+portMUX_TYPE bleMux = portMUX_INITIALIZER_UNLOCKED;
+BLEServer *bleServer = nullptr;
+BLECharacteristic *bleStatChar = nullptr;
+// BLE 配網完成重開機後，連上 Wi-Fi 時顯示 3.5 秒確認畫面
+bool provFlag = false, wifiBannerOk = true;
+uint32_t wifiBannerUntil = 0, provDeadline = 0;
+String wifiBannerIp;
+
 // ------------------------------------------------------------------ 前置宣告
 void showNotif(const String &taskId, IconKind icon, const String &title, const String &sub,
                Expr mood, bool requireAck, uint32_t durationMs, const String &cb);
 void clearNotif();
 void ackNotif(bool ok);
 void apStart();
+void bleStart();
+void bleExit();
 void apStop();
 void wifiStartSta();
 void wifiClear();
@@ -605,7 +634,7 @@ void drawClockPage(TFT_eSPI &g) {
     g.drawString(dt, 120, 164, 4);
     if (!online) {
       g.setTextColor(RGB(120, 90, 20), C_BG);
-      g.drawString(apOn ? "AP GrokFace-Setup" : "OFFLINE  HOLD FOR WIFI", 120, 190, 2);
+      g.drawString(apOn ? "AP GrokFace-Setup" : "OFFLINE  HOLD FOR BLE", 120, 190, 2);
     }
   } else {
     g.setTextColor(RGB(70, 76, 90), C_BG);
@@ -622,7 +651,7 @@ void drawClockPage(TFT_eSPI &g) {
       g.drawString("AP: GrokFace-Setup", 120, 186, 2);
       g.drawString("192.168.4.1", 120, 204, 2);
     } else if (!online) {
-      g.drawString("HOLD FOR WIFI", 120, 186, 2);
+      g.drawString("HOLD FOR BLE", 120, 186, 2);
     }
   }
 }
@@ -674,6 +703,7 @@ void drawPomoPage(TFT_eSPI &g) {
     col = ((millis() / 500) & 1) ? C_AMBER : RGB(150, 100, 20);
   }
   if (pomo == P_DONE) { label = "DONE"; hint = "TAP TO RESET"; col = C_GREEN; }
+  if (pomoResetFlashUntil && (int32_t)(millis() - pomoResetFlashUntil) < 0) { label = "RESET"; col = C_CYAN; }
 
   drawBezelTrack(g, RGB(32, 18, 16));
   if (frac > 0.995f) {
@@ -845,10 +875,77 @@ void drawAck(TFT_eSPI &g) {
   }
 }
 
+// ---------------------------------------------------------------- BLE 配網畫面
+void drawBluetoothIcon(TFT_eSPI &g, int16_t cx, int16_t cy, uint16_t col, uint16_t bg) {
+  const float pts[7][2] = { {-13, -13}, {13, 13}, {0, 26}, {0, -26}, {-13, 13}, {13, -13}, {0, -26} };
+  for (int i = 0; i < 6; i++)
+    g.drawWideLine(cx + pts[i][0], cy + pts[i][1], cx + pts[i + 1][0], cy + pts[i + 1][1], 4, col, bg);
+}
+
+void drawBlePage(TFT_eSPI &g) {
+  g.setTextDatum(MC_DATUM);
+  if (bleUi == 1) {
+    g.fillSmoothCircle(120, 72, 36, C_GREEN, C_BG);
+    g.drawWideLine(104, 74, 115, 86, 7, C_EYE, C_GREEN);
+    g.drawWideLine(115, 86, 138, 58, 7, C_EYE, C_GREEN);
+    g.setTextColor(C_EYE, C_BG);
+    g.drawString("WIFI SAVED", 120, 132, 4);
+    g.setTextColor(RGB(150, 160, 180), C_BG);
+    g.drawString("REBOOTING...", 120, 160, 2);
+    return;
+  }
+  float a = 0.5f + 0.5f * sinf(millis() / 450.0f);
+  uint16_t back = bleUi == 2 ? RGB(150, 40, 40) : RGB(0, (uint8_t)(50 + 50 * a), (uint8_t)(120 + 100 * a));
+  g.fillSmoothCircle(120, 72, 36, back, C_BG);
+  drawBluetoothIcon(g, 120, 72, C_EYE, back);
+  g.setTextColor(C_EYE, C_BG);
+  g.drawString(bleUi == 2 ? "ERROR" : "BLE SETUP", 120, 128, 4);
+  if (bleUi == 2) {
+    g.setTextColor(RGB(255, 140, 120), C_BG);
+    g.drawString("EMPTY SSID", 120, 152, 2);
+  } else if (bleConnected) {
+    g.setTextColor(C_GREEN, C_BG);
+    g.drawString("CONNECTED", 120, 152, 2);
+  } else {
+    g.setTextColor(C_CYAN, C_BG);
+    g.drawString("Name: GrokFace", 120, 152, 2);
+  }
+  g.fillSmoothRoundRect(70, 172, 100, 38, 19, RGB(70, 74, 92), C_BG);
+  g.setTextColor(C_EYE);
+  g.drawString("Cancel", 120, 192, 4);
+}
+
+void drawWifiBanner(TFT_eSPI &g) {
+  g.setTextDatum(MC_DATUM);
+  if (wifiBannerOk) {
+    g.fillSmoothCircle(120, 56, 26, C_GREEN, C_BG);
+    g.drawWideLine(108, 57, 116, 66, 6, C_EYE, C_GREEN);
+    g.drawWideLine(116, 66, 133, 45, 6, C_EYE, C_GREEN);
+    g.setTextColor(C_EYE, C_BG);
+    g.drawString("WIFI OK", 120, 108, 4);
+    uint8_t f = tft.textWidth(wifiBannerIp, 4) <= 196 ? 4 : 2;
+    g.setTextColor(C_CYAN, C_BG);
+    g.drawString(wifiBannerIp, 120, 138, f);
+    g.setTextColor(RGB(150, 160, 180), C_BG);
+    g.drawString("grokface.local", 120, 166, 2);
+  } else {
+    g.fillSmoothCircle(120, 56, 26, RGB(190, 50, 50), C_BG);
+    g.drawWideLine(108, 44, 132, 68, 6, C_EYE, RGB(190, 50, 50));
+    g.drawWideLine(132, 44, 108, 68, 6, C_EYE, RGB(190, 50, 50));
+    g.setTextColor(C_EYE, C_BG);
+    g.drawString("WIFI FAIL", 120, 108, 4);
+    g.setTextColor(RGB(150, 160, 180), C_BG);
+    g.drawString("Check name / password", 120, 140, 2);
+    g.drawString("Clock page: HOLD FOR BLE", 120, 162, 2);
+  }
+}
+
 void drawScene(TFT_eSPI &g) {
   g.fillRect(0, 0, 240, 240, C_BG);
+  if (bleMode) { drawBlePage(g); return; }
   if (ov == OV_ACK) { drawAck(g); return; }
   if (ov == OV_SHOW) { drawNotif(g); return; }
+  if (wifiBannerUntil && (int32_t)(millis() - wifiBannerUntil) < 0) { drawWifiBanner(g); return; }
   switch (page) {
     case 0: drawFacePage(g); break;
     case 1: drawClockPage(g); break;
@@ -1081,14 +1178,19 @@ void pomoEditStep(int dir) {
 void pomoEditDone() {
   pomoSetDurationSec((uint32_t)pomoEditMin * 60, true);
   pomoEditing = false;
+  pomoResetCooldownUntil = millis() + POMO_COOLDOWN_MS;
+  pomoLastTapMs = 0;
   pomoLog("edit done");
 }
 
 void pomoEditReset() {
-  // 回到 25 分鐘並套用
-  pomoEditMin = 25;
-  pomoSetDurationSec(25 * 60, true);
-  pomoLog("edit reset 25m");
+  // 取消尚未儲存的 +/- 調整，還原成最新設定的時長，回到 idle 並離開修改模式
+  pomoEditMin = (int)((pomoDurMs + 59999UL) / 60000UL);
+  pomoReset();
+  pomoEditing = false;
+  pomoResetCooldownUntil = millis() + POMO_COOLDOWN_MS;
+  pomoLastTapMs = 0;
+  pomoLog("edit reset");
 }
 
 void pomoFinished() {
@@ -1131,6 +1233,11 @@ void handleOverlayTouch(TouchEvent e) {
 void handleTouch(TouchEvent e) {
   if (e == TE_NONE) return;
   touchActivity();
+  if (bleMode) {
+    if (bleRestartAt) return;
+    if (e == TE_LONG || (e == TE_TAP && pendingTapY >= 164)) bleExit();
+    return;
+  }
   if (ov == OV_ACK) return;
   if (ov == OV_SHOW) { handleOverlayTouch(e); return; }
 
@@ -1170,10 +1277,7 @@ void handleTouch(TouchEvent e) {
       }
       break;
     case 1:
-      if (e == TE_LONG) {
-        if (online) Serial.println("[clock] online, setup AP not needed (use serial 'ap')");
-        else if (apOn) apStop(); else apStart();
-      }
+      if (e == TE_LONG) bleStart();
       break;
     case 2:
       if (pomoEditing) {
@@ -1187,13 +1291,29 @@ void handleTouch(TouchEvent e) {
         }
         break;
       }
-      // 觸控抖動保護：同一次觸控若被拆成兩個事件，第二個會在很短時間內出現，這段時間內的重複事件忽略。
-      if ((e == TE_TAP || e == TE_LONG) && pomoGuardUntil && (int32_t)(now - pomoGuardUntil) < 0) {
-        Serial.println("[pomo] ignored duplicate touch");
-        break;
+      // 單點＝開始／暫停／繼續；快速點兩下＝重設回最新設定的時長；長按＝SET TIME
+      if (e == TE_TAP) {
+        if (pomoResetCooldownUntil && (int32_t)(now - pomoResetCooldownUntil) < 0) {
+          Serial.println("[pomo] tap ignored (cooldown)");
+          break;
+        }
+        uint32_t dt = now - pomoLastTapMs;
+        if (pomoLastTapMs != 0 && dt < POMO_DOUBLE_MIN_MS) {
+          Serial.println("[pomo] tap ignored (bounce)");
+        } else if (pomoLastTapMs != 0 && dt <= POMO_DOUBLE_MAX_MS) {
+          pomoReset();
+          pomoLastTapMs = 0;
+          pomoResetCooldownUntil = now + POMO_COOLDOWN_MS;
+          pomoResetFlashUntil = now + 700;
+          pomoLog("double tap reset");
+        } else {
+          pomoToggle();
+          pomoLastTapMs = now;
+        }
+      } else if (e == TE_LONG) {
+        pomoEnterEdit();
+        pomoLastTapMs = 0;
       }
-      if (e == TE_TAP) { pomoToggle(); pomoGuardUntil = now + POMO_GUARD_MS; }
-      else if (e == TE_LONG) { pomoEnterEdit(); pomoGuardUntil = now + POMO_GUARD_MS; }
       break;
   }
 }
@@ -1249,24 +1369,31 @@ int jsonFind(const String &s, const char *key) {
   return -1;
 }
 
-bool jsonStr(const String &s, const char *key, String &out, size_t maxLen = 80) {
+bool jsonStr(const String &s, const char *key, String &out, size_t maxLen = 80, bool utf8 = false) {
   int p = jsonFind(s, key);
   if (p < 0 || p >= (int)s.length() || s[p] != '"') return false;
   out = "";
   int n = s.length();
   for (int i = p + 1; i < n && s[i] != '"'; i++) {
     unsigned char c = s[i];
+    String enc;                       // 需要輸出多個位元組時使用（\u 轉 UTF-8）
     if (c == '\\' && i + 1 < n) {
       char d = s[++i];
       if (d == 'n' || d == 't' || d == 'r') c = ' ';
       else if (d == 'u') {
+        unsigned long cp = 0;
+        if (i + 4 < n) cp = strtoul(s.substring(i + 1, i + 5).c_str(), nullptr, 16);
         i += 4;
-        c = '?';
+        if (utf8 && cp >= 0x80) {
+          if (cp < 0x800) { enc += (char)(0xC0 | (cp >> 6)); enc += (char)(0x80 | (cp & 0x3F)); }
+          else { enc += (char)(0xE0 | (cp >> 12)); enc += (char)(0x80 | ((cp >> 6) & 0x3F)); enc += (char)(0x80 | (cp & 0x3F)); }
+        } else c = (cp >= 0x20 && cp < 0x7F) ? (unsigned char)cp : '?';
       } else c = d;
-    } else if (c >= 0x80) {
+    } else if (c >= 0x80 && !utf8) {
       while (i + 1 < n && ((unsigned char)s[i + 1] & 0xC0) == 0x80) i++;
       c = '?';
     }
+    if (enc.length()) { if (out.length() + enc.length() <= maxLen) out += enc; continue; }
     if (c < 0x20 || c == 0x7F) continue;
     if (out.length() < maxLen) out += (char)c;
   }
@@ -1318,6 +1445,14 @@ void onOnline() {
   configTzTime("CST-8", "pool.ntp.org", "time.google.com");
   Serial.printf("[mem] after wifi up: free heap %u, largest block %u\n",
                 (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
+  if (provFlag) {
+    provFlag = false;
+    prefs.remove("prov");
+    wifiBannerOk = true;
+    wifiBannerIp = WiFi.localIP().toString();
+    wifiBannerUntil = millis() + 3500;
+    touchActivity();
+  }
 }
 
 void wifiStartSta() {
@@ -1341,6 +1476,13 @@ void wifiTick() {
     applyWifiAt = 0;
     if (apOn) apStop();
     wifiStartSta();
+  }
+  if (provFlag && !online && (int32_t)(now - provDeadline) >= 0) {
+    provFlag = false;
+    prefs.remove("prov");
+    wifiBannerOk = false;
+    wifiBannerUntil = now + 3500;
+    Serial.println("[wifi] BLE-provisioned Wi-Fi did not connect in time");
   }
   if (!staWanted) return;
   bool conn = (WiFi.status() == WL_CONNECTED);
@@ -1390,6 +1532,136 @@ void wifiSave(const String &ssid, const String &pass) {
   staSsid = ssid; staPass = pass;
   prefs.putString("ssid", ssid);
   prefs.putString("pass", pass);
+}
+
+// ================================================================== BLE 配網
+// 注意：BLE 回呼在 BLE 的 FreeRTOS 任務裡執行，不是 loop()。
+// 回呼只把資料複製進緩衝區並設旗標；NVS 寫入、通知、畫面與重開機都在 loop() 處理。
+class GfServerCb : public BLEServerCallbacks {
+  void onConnect(BLEServer *) override { bleConnected = true; }
+  void onDisconnect(BLEServer *srv) override {
+    bleConnected = false;
+    if (bleMode && !bleRestartAt) srv->startAdvertising();
+  }
+};
+
+class GfWriteCb : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic *c) override {
+    String v = c->getValue();
+    uint32_t now = millis();
+    portENTER_CRITICAL(&bleMux);
+    if (!bleConfigPending) {
+      if (now - bleLastWriteAt > 3000) bleLen = 0;       // 新的一次傳輸
+      bleLastWriteAt = now;
+      for (size_t i = 0; i < v.length() && bleLen < sizeof(bleBuf) - 1; i++) bleBuf[bleLen++] = v[i];
+      bleBuf[bleLen] = 0;
+      int k = (int)bleLen - 1;
+      while (k >= 0 && (bleBuf[k] == ' ' || bleBuf[k] == '\n' || bleBuf[k] == '\r' || bleBuf[k] == '\t')) k--;
+      if (k >= 0 && bleBuf[k] == '}') bleConfigPending = true;   // JSON 收齊了
+    }
+    portEXIT_CRITICAL(&bleMux);
+  }
+};
+
+void bleNotify(const char *msg) {
+  if (!bleStatChar) return;
+  String v(msg);
+  bleStatChar->setValue(v);
+  bleStatChar->notify();
+}
+
+void bleStart() {
+  if (bleMode) return;
+  if (ov != OV_NONE) clearNotif();
+  // 先把 Wi-Fi 全部關掉，讓 BLE 有最大的 heap，也避免射頻共存問題
+  if (serverStarted) { server.stop(); serverStarted = false; }
+  if (mdnsUp) { MDNS.end(); mdnsUp = false; }
+  online = false; staWanted = false; apOn = false; applyWifiAt = 0;
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+  delay(100);
+  Serial.printf("[mem] before BLE: free heap %u, largest block %u\n", (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
+
+  BLEDevice::init("GrokFace");
+  BLEDevice::setMTU(256);
+  bleServer = BLEDevice::createServer();
+  bleServer->setCallbacks(new GfServerCb());
+  BLEService *svc = bleServer->createService(BLE_SVC_UUID);
+  BLECharacteristic *cfg = svc->createCharacteristic(BLE_CFG_UUID, BLECharacteristic::PROPERTY_WRITE);
+  cfg->setCallbacks(new GfWriteCb());
+  bleStatChar = svc->createCharacteristic(BLE_STAT_UUID, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
+  bleStatChar->addDescriptor(new BLE2902());
+  String ready("READY");
+  bleStatChar->setValue(ready);
+  svc->start();
+  // 廣播封包預算 31B：主封包 = Flags(3B) + 完整名稱 "GrokFace"(10B) = 13B；
+  // 128-bit Service UUID(18B) 放 scan response。不用 addServiceUUID/setMinPreferred（會讓主封包 >31B 被截斷）。
+  BLEAdvertising *adv = BLEDevice::getAdvertising();
+  BLEAdvertisementData advData, scanData;
+  advData.setFlags(0x06);   // LE General Discoverable | BR/EDR not supported
+  advData.setName("GrokFace");
+  scanData.setCompleteServices(BLEUUID(BLE_SVC_UUID));
+  adv->setAdvertisementData(advData);
+  adv->setScanResponseData(scanData);
+  adv->setScanResponse(true);
+  BLEDevice::startAdvertising();
+
+  bleMode = true;
+  bleUi = 0;
+  bleConnected = false;
+  bleConfigPending = false;
+  bleLen = 0;
+  bleRestartAt = 0;
+  touchActivity();
+  Serial.println("[ble] advertising as GrokFace (adv: flags+name; scan rsp: service UUID 7b4f0001-...)");
+  Serial.printf("[mem] BLE active: free heap %u, largest block %u\n", (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
+}
+
+void bleExit() {
+  Serial.println("[ble] leaving BLE mode -> reboot (reclaims BLE RAM, resumes Wi-Fi)");
+  Serial.flush();
+  delay(150);
+  ESP.restart();
+}
+
+void bleTick() {
+  if (!bleMode) return;
+  uint32_t now = millis();
+  if (bleRestartAt) {
+    if ((int32_t)(now - bleRestartAt) >= 0) { Serial.println("[ble] config saved -> rebooting"); Serial.flush(); delay(50); ESP.restart(); }
+    return;
+  }
+  if (bleUi == 2 && (int32_t)(now - bleErrUntil) >= 0) bleUi = 0;
+  if (!bleConfigPending) return;
+
+  char tmp[sizeof(bleBuf)];
+  portENTER_CRITICAL(&bleMux);
+  memcpy(tmp, bleBuf, sizeof(bleBuf));
+  bleLen = 0;
+  portEXIT_CRITICAL(&bleMux);
+  tmp[sizeof(tmp) - 1] = 0;
+  String body(tmp);
+  String ssid, pass, cb;
+  jsonStr(body, "ssid", ssid, 32, true);
+  jsonStr(body, "pass", pass, 63, true);
+  jsonStr(body, "cburl", cb, 160, true);
+  ssid.trim();
+  bleConfigPending = false;
+
+  if (ssid.length() == 0) {
+    bleUi = 2;
+    bleErrUntil = now + 2500;
+    bleNotify("ERROR:EMPTY_SSID");
+    Serial.println("[ble] config rejected: empty ssid");
+    return;
+  }
+  wifiSave(ssid, pass);
+  if (cb.length() && cb.startsWith("http://")) { defaultCb = cb; prefs.putString("cburl", cb); }
+  prefs.putUChar("prov", 1);
+  bleUi = 1;
+  bleNotify("SAVED");
+  bleRestartAt = now + 900;     // 讓 SAVED 通知送出去、畫面顯示 WIFI SAVED
+  Serial.printf("[ble] config saved (SSID %u bytes, password hidden)\n", (unsigned)ssid.length());
 }
 
 // ================================================================== HTTP API
@@ -1449,7 +1721,7 @@ String statusJson() {
   struct tm t;
   if (getTimeValid(t, nullptr)) {
     char b[24];
-    strftime(b, sizeof(b), "%Y-%m-%d %H:%M:%S", &t);
+    snprintf(b, sizeof(b), "%04d-%02d-%02d %02d:%02d:%02d", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec);
     j += ",\"time\":\""; j += b; j += "\"";
   } else j += ",\"time\":null";
   j += ",\"callbackSet\":"; j += defaultCb.length() ? "true" : "false";
@@ -1618,7 +1890,7 @@ void registerRoutes() {
 void printHelp() {
   Serial.println(F("單鍵：1=待機 2=開心 3=驚訝 4=愛心 5=愛睏 6=好奇 7=瞇眼 8=眨眼 9=害羞 0=專注"));
   Serial.println(F("      t=示範通知(再按取消) o=OK k=Hold p=下一頁 h=說明"));
-  Serial.println(F("整行：pomo set <min>|play|pause|toggle|reset|edit | wifi <SSID> <PASS> | wifi clear | callback <URL> | callback clear | ap | ip | status"));
+  Serial.println(F("整行：pomo set <min>|play|pause|toggle|reset|edit | wifi <SSID> <PASS> | wifi clear | callback <URL> | callback clear | ble | ap | ip | status"));
 }
 
 void printStatus() {
@@ -1629,7 +1901,7 @@ void printStatus() {
   struct tm t;
   if (getTimeValid(t, nullptr)) {
     char b[24];
-    strftime(b, sizeof(b), "%Y-%m-%d %H:%M:%S", &t);
+    snprintf(b, sizeof(b), "%04d-%02d-%02d %02d:%02d:%02d", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec);
     Serial.printf("[status] time=%s (CST-8)\n", b);
   } else Serial.println("[status] time=not synced");
   Serial.printf("[status] callback=%s lastCb=%d lastAck=%s/%s/%u\n", defaultCb.length() ? "set" : "none", lastCbCode,
@@ -1680,6 +1952,7 @@ void handleLine(String line) {
   cmd.toLowerCase();
   arg.trim();
   touchActivity();
+  if (bleMode && (cmd == "wifi" || cmd == "ap")) { Serial.println(F("[ble] BLE 模式中，先輸入 ble 離開")); return; }
 
   if (cmd == "wifi") {
     if (arg == "clear") { wifiClear(); return; }
@@ -1695,6 +1968,8 @@ void handleLine(String line) {
     if (arg == "clear") { defaultCb = ""; prefs.remove("cburl"); Serial.println("[callback] cleared"); }
     else if (arg.startsWith("http://")) { defaultCb = arg; prefs.putString("cburl", arg); Serial.println("[callback] saved"); }
     else Serial.println(F("callback 只支援 http:// 網址；清除用 callback clear"));
+  } else if (cmd == "ble") {
+    if (bleMode) bleExit(); else bleStart();
   } else if (cmd == "ap") {
     if (apOn) apStop(); else apStart();
   } else if (cmd == "pomo") {
@@ -1747,6 +2022,8 @@ void setup() {
   prefs.begin("grokface", false);
   uint32_t savedPomo = prefs.getUInt("pomosec", 0);
   if (savedPomo >= 60 && savedPomo <= POMO_MAX_SEC) { pomoDurMs = savedPomo * 1000UL; pomoRemain = pomoDurMs; }
+  provFlag = prefs.getUChar("prov", 0) != 0;
+  provDeadline = millis() + 60000;
   staSsid = prefs.getString("ssid", "");
   staPass = prefs.getString("pass", "");
   defaultCb = prefs.getString("cburl", "");
@@ -1772,6 +2049,7 @@ void loop() {
   touchPoll();
   handleSerial();
   wifiTick();
+  bleTick();
   if (serverStarted) server.handleClient();
 
   TouchEvent e = pendingTouch;
@@ -1780,7 +2058,7 @@ void loop() {
   updateTimers();
 
   uint32_t now = millis();
-  uint32_t interval = (page == 0 || ov != OV_NONE) ? 25 : 100;
+  uint32_t interval = (page == 0 || ov != OV_NONE || bleMode) ? 25 : 100;
   if (now - lastFrame >= interval) {
     lastFrame = now;
     computeTargets();

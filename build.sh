@@ -11,6 +11,9 @@
 #   arduino-cli core install esp32:esp32@3.3.13
 #   arduino-cli lib install TFT_eSPI
 #
+# 分區表：使用 huge_app（app 3 MB，無 OTA）。NodeMCU-32S 這塊板子沒有 PartitionScheme 選單，
+#   所以用 build.partitions / upload.maximum_size 兩個 build property 覆寫（等同選 Huge APP）。
+#
 # TFT_eSPI 設定：草稿資料夾內的 tft_setup.h 會被 TFT_eSPI 自動讀取，不必改函式庫的 User_Setup.h。
 # 下面的 -D 旗標是第二層保險（內容與 tft_setup.h 相同），就算 tft_setup.h 沒被讀到也會用這組腳位。
 
@@ -28,6 +31,8 @@ compile() {
   arduino-cli compile --fqbn "$FQBN" \
     --build-property "compiler.cpp.extra_flags=$FLAGS" \
     --build-property "compiler.c.extra_flags=$FLAGS" \
+    --build-property "build.partitions=huge_app" \
+    --build-property "upload.maximum_size=3145728" \
     --output-dir "$OUT" "$SKETCH"
 }
 
