@@ -20,3 +20,8 @@ Thumbs.db
 *.pem
 *.key
 secrets.*
+
+# webhook 機密與備份
+.webhook-secret
+.webhook-url
+*.bak*
