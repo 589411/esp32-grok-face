@@ -33,7 +33,7 @@ struct Notif {
   uint32_t startAt = 0;
 };
 
-struct AckRec { String taskId; const char *action; uint32_t seq; };
+struct AckRec { String taskId; const char *action; uint32_t seq; String text; String time; uint32_t atMs; };
 
 enum PomoState : uint8_t { P_IDLE, P_RUN, P_PAUSE, P_DONE };
 

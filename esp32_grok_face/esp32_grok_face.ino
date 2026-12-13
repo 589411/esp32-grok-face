@@ -3,7 +3,7 @@
   NodeMCU-32S + Waveshare 1.28" 圓形觸控螢幕（GC9A01 240x240 SPI + CST816S I2C 觸控，位址 0x15）
 
   v2 功能：
-    - 個性：單點笑眼、連點害羞、2 分鐘沒理就打瞌睡、上下滑切換心情、長按示範通知
+    - 個性：單點笑眼、連點害羞、2 分鐘沒理就打瞌睡、上下滑切換心情
     - 左右滑切 3 頁：Face / NTP 時鐘 / 圓框番茄鐘
     - 通知確認浮層：圖示 + 簡短英文 + OK / Hold 兩顆按鈕
     - 非阻塞 Wi-Fi、SoftAP 設定頁、區網 HTTP API（http://grokface.local）、Serial 指令
@@ -132,7 +132,9 @@ volatile bool bleConnected = false;
 volatile bool bleConfigPending = false;       // 由 BLE 任務設定，loop() 處理
 uint8_t bleUi = 0;                            // 0 等待/已連線, 1 已儲存, 2 錯誤
 uint32_t bleRestartAt = 0, bleErrUntil = 0, bleLastWriteAt = 0;
-char bleBuf[320];
+volatile uint32_t bleDiscAt = 0;      // 連線中斷的時間（0 = 沒有中斷）；超過寬限期還沒存設定就自動回到表情畫面
+uint32_t bleStartedAt = 0;
+char bleBuf[640];
 volatile size_t bleLen = 0;
 portMUX_TYPE bleMux = portMUX_INITIALIZER_UNLOCKED;
 BLEServer *bleServer = nullptr;
@@ -165,6 +167,7 @@ bool tpReleaseCand = false;       // 讀到「沒有手指」，但還在確認�
 uint32_t tpReleaseAt = 0;
 static const uint32_t TP_RELEASE_CONFIRM_MS = 60;   // 放開確認時間：期間手指又出現就視為同一次觸控
 uint32_t tpDownAt = 0, tpLastSeenAt = 0, tpLastPollAt = 0;
+uint32_t touchIgnoreBefore = 0;   // 這個時間點之前按下的觸控一律忽略（通知關閉／確認後，避免同一根手指的放開被當成新操作）
 int16_t tpStartX = 0, tpStartY = 0, tpLastX = 0, tpLastY = 0;
 uint8_t tpGestureSeen = 0;
 
@@ -891,7 +894,7 @@ void drawBlePage(TFT_eSPI &g) {
     g.setTextColor(C_EYE, C_BG);
     g.drawString("WIFI SAVED", 120, 132, 4);
     g.setTextColor(RGB(150, 160, 180), C_BG);
-    g.drawString("REBOOTING...", 120, 160, 2);
+    g.drawString("BACK TO FACE...", 120, 160, 2);
     return;
   }
   float a = 0.5f + 0.5f * sinf(millis() / 450.0f);
@@ -980,13 +983,14 @@ bool setupCanvas() {
 }
 
 // ================================================================== 通知邏輯
-bool iconFromName(const String &n, IconKind &out) {
-  if (n == "bell") out = IC_BELL;
-  else if (n == "check") out = IC_CHECK;
-  else if (n == "alert") out = IC_ALERT;
-  else if (n == "mail") out = IC_MAIL;
-  else if (n == "rocket") out = IC_ROCKET;
-  else if (n == "bot") out = IC_BOT;
+bool iconFromName(const String &n0, IconKind &out) {
+  String n = n0; n.toLowerCase(); n.trim();
+  if (n == "bell" || n == "calendar" || n == "event" || n == "info") out = IC_BELL;
+  else if (n == "check" || n == "ok" || n == "done") out = IC_CHECK;
+  else if (n == "alert" || n == "warn" || n == "warning" || n == "error") out = IC_ALERT;
+  else if (n == "mail" || n == "email") out = IC_MAIL;
+  else if (n == "rocket" || n == "bolt" || n == "deploy") out = IC_ROCKET;
+  else if (n == "bot" || n == "chat" || n == "message") out = IC_BOT;
   else return false;
   return true;
 }
@@ -1069,9 +1073,18 @@ void showNotif(const String &taskId, IconKind icon, const String &title, const S
 void clearNotif() {
   if (ov == OV_NONE) return;
   ov = OV_NONE;
+  touchIgnoreBefore = millis() + 1;
   setExpr(EX_IDLE, 0, false);
   touchActivity();
   Serial.println("[notify] cleared");
+}
+
+String timeStr() {
+  struct tm t;
+  if (!getTimeValid(t, nullptr)) return String("");
+  char b[24];
+  snprintf(b, sizeof(b), "%04d-%02d-%02d %02d:%02d:%02d", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec);
+  return String(b);
 }
 
 void ackNotif(bool ok) {
@@ -1082,15 +1095,19 @@ void ackNotif(bool ok) {
   lastAck.taskId = notif.taskId;
   lastAck.action = ok ? "ok" : "hold";
   lastAck.seq = ++ackSeq;
+  lastAck.text = notif.title;
+  lastAck.time = timeStr();
+  lastAck.atMs = millis();
   touchActivity();
   Serial.printf("[ack] taskId=%s action=%s seq=%u\n", lastAck.taskId.c_str(), lastAck.action, (unsigned)lastAck.seq);
 
   String url = notif.callbackUrl.length() ? notif.callbackUrl : defaultCb;
   if (url.length()) {
-    String esc = lastAck.taskId;
-    esc.replace("\\", "\\\\"); esc.replace("\"", "\\\"");
+    String esc = jsonEsc(lastAck.taskId);
     cbUrl = url;
-    cbBody = String("{\"taskId\":\"") + esc + "\",\"action\":\"" + lastAck.action + "\",\"seq\":" + lastAck.seq + "}";
+    cbBody = String("{\"id\":\"") + esc + "\",\"taskId\":\"" + esc + "\",\"action\":\"" + lastAck.action +
+             "\",\"text\":\"" + jsonEsc(lastAck.text) + "\",\"seq\":" + lastAck.seq +
+             ",\"time\":\"" + jsonEsc(lastAck.time) + "\"}";
     cbPending = true;
   }
 }
@@ -1108,6 +1125,14 @@ void doCallback() {
   http.addHeader("Content-Type", "application/json");
   int code = http.POST(cbBody);
   http.end();
+  if (code <= 0) {                 // 失敗就再試一次（接收端剛好忙或 Wi-Fi 省電喚醒）
+    delay(200);
+    if (http.begin(client, cbUrl)) {
+      http.addHeader("Content-Type", "application/json");
+      code = http.POST(cbBody);
+      http.end();
+    }
+  }
   lastCbCode = code;
   Serial.printf("[callback] POST -> %d\n", code);
 }
@@ -1221,13 +1246,21 @@ void changePage(int dir) {
 
 void handleOverlayTouch(TouchEvent e) {
   uint32_t now = millis();
+  // 通知出現時手指就已經按在螢幕上的那一次觸控，放開時不算數（避免誤確認／誤關閉）
+  if (tpDownAt < notif.startAt) { Serial.println("[touch] overlay ignored (finger was already down)"); return; }
   if (!notif.requireAck) {
     if (e == TE_TAP || e == TE_LONG) clearNotif();
     return;
   }
-  if (e != TE_TAP || now - notif.startAt < 350) return;
-  Serial.printf("[touch] tap at %d,%d\n", pendingTapX, pendingTapY);
-  if (pendingTapY >= 134) ackNotif(pendingTapX < 120);
+  if (now - notif.startAt < 250) return;
+  // 寬鬆命中區：下半部（y >= 128）整塊都算按鈕，左半 = OK、右半 = Hold；短按、長按、手指滑動（以按下位置為準）都接受
+  int16_t hx, hy;
+  if (e == TE_TAP)       { hx = pendingTapX; hy = pendingTapY; }
+  else if (e == TE_LONG) { hx = tpLastX;     hy = tpLastY; }
+  else if (e == TE_SWIPE_L || e == TE_SWIPE_R || e == TE_SWIPE_U || e == TE_SWIPE_D) { hx = tpStartX; hy = tpStartY; }
+  else return;
+  Serial.printf("[touch] overlay ev=%d at %d,%d\n", (int)e, hx, hy);
+  if (hy >= 128) ackNotif(hx < 120);
 }
 
 void handleTouch(TouchEvent e) {
@@ -1240,6 +1273,7 @@ void handleTouch(TouchEvent e) {
   }
   if (ov == OV_ACK) return;
   if (ov == OV_SHOW) { handleOverlayTouch(e); return; }
+  if (tpDownAt < touchIgnoreBefore) { Serial.println("[touch] ignored (finger down before notification closed)"); return; }
 
   if (page == 0 && expr == EX_SLEEPY) {
     wakeUp();
@@ -1271,11 +1305,8 @@ void handleTouch(TouchEvent e) {
         moodCycleIdx = (uint8_t)((moodCycleIdx + (e == TE_SWIPE_U ? 1 : 2)) % 3);
         setExpr(cycle[moodCycleIdx], 3000);
         Serial.printf("[face] mood %s\n", moodName());
-      } else if (e == TE_LONG) {
-        Serial.println("[touch] long press -> demo notify");
-        demoNotify();
       }
-      break;
+      break;   // 表情頁長按不再跳出示範通知；要看示範通知請用 Serial t 或 /notify
     case 1:
       if (e == TE_LONG) bleStart();
       break;
@@ -1322,6 +1353,7 @@ void updateTimers() {
   uint32_t now = millis();
   if (ov == OV_ACK && now - ackStart >= ACK_MS) {
     ov = OV_NONE;
+    touchIgnoreBefore = now + 1;
     page = 0;
     if (ackAnim == 1) setExpr(EX_HAPPY, 1200, false); else setExpr(EX_IDLE, 0, false);
     touchActivity();
@@ -1455,8 +1487,36 @@ void onOnline() {
   }
 }
 
+void onWifiEvent(arduino_event_id_t ev, arduino_event_info_t info) {
+  if (ev == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+    static uint32_t lastLog = 0;
+    if (millis() - lastLog > 4000) {
+      lastLog = millis();
+      Serial.printf("[wifi] STA disconnected, reason=%d (201=找不到 AP, 15/202=密碼或驗證失敗, 2=驗證逾時)\n", (int)info.wifi_sta_disconnected.reason);
+    }
+  }
+}
+
+void wifiScan() {
+  bool wasOff = (WiFi.getMode() == WIFI_OFF);
+  if (wasOff) WiFi.mode(WIFI_STA);
+  bool resume = staWanted && !online;
+  if (resume) { WiFi.setAutoReconnect(false); WiFi.disconnect(); delay(400); }   // 連線嘗試中無法掃描
+  Serial.println("[scan] scanning...");
+  int n = WiFi.scanNetworks(false, true);
+  for (int i = 0; i < n && i < 20; i++)
+    Serial.printf("[scan] %2d ch%-2d %4ddBm %s %s%s\n", i + 1, WiFi.channel(i), WiFi.RSSI(i), WiFi.encryptionType(i) == WIFI_AUTH_OPEN ? "open" : "sec ",
+                  WiFi.SSID(i).c_str(), (staSsid.length() && WiFi.SSID(i) == staSsid) ? "   <== saved" : "");
+  Serial.printf("[scan] %d networks; saved SSID %s\n", n, (staSsid.length() == 0) ? "none" : "(see <== mark)");
+  WiFi.scanDelete();
+  if (resume) { WiFi.setAutoReconnect(true); WiFi.begin(staSsid.c_str(), staPass.c_str()); staBeginAt = millis(); }
+  if (wasOff) WiFi.mode(WIFI_OFF);
+}
+
 void wifiStartSta() {
   if (staSsid.length() == 0) return;
+  static bool evHooked = false;
+  if (!evHooked) { WiFi.onEvent(onWifiEvent); evHooked = true; }
   WiFi.persistent(false);
   WiFi.mode(apOn ? WIFI_AP_STA : WIFI_STA);
   WiFi.setHostname("grokface");
@@ -1538,9 +1598,10 @@ void wifiSave(const String &ssid, const String &pass) {
 // 注意：BLE 回呼在 BLE 的 FreeRTOS 任務裡執行，不是 loop()。
 // 回呼只把資料複製進緩衝區並設旗標；NVS 寫入、通知、畫面與重開機都在 loop() 處理。
 class GfServerCb : public BLEServerCallbacks {
-  void onConnect(BLEServer *) override { bleConnected = true; }
+  void onConnect(BLEServer *) override { bleConnected = true; bleDiscAt = 0; bleStartedAt = millis(); }
   void onDisconnect(BLEServer *srv) override {
     bleConnected = false;
+    bleDiscAt = millis() ? millis() : 1;
     if (bleMode && !bleRestartAt) srv->startAdvertising();
   }
 };
@@ -1549,6 +1610,8 @@ class GfWriteCb : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic *c) override {
     String v = c->getValue();
     uint32_t now = millis();
+    bleStartedAt = now;                                  // 有寫入＝有活動，延後逾時
+    Serial.printf("[ble] write %u bytes\n", (unsigned)v.length());
     portENTER_CRITICAL(&bleMux);
     if (!bleConfigPending) {
       if (now - bleLastWriteAt > 3000) bleLen = 0;       // 新的一次傳輸
@@ -1612,6 +1675,8 @@ void bleStart() {
   bleConfigPending = false;
   bleLen = 0;
   bleRestartAt = 0;
+  bleDiscAt = 0;
+  bleStartedAt = millis();
   touchActivity();
   Serial.println("[ble] advertising as GrokFace (adv: flags+name; scan rsp: service UUID 7b4f0001-...)");
   Serial.printf("[mem] BLE active: free heap %u, largest block %u\n", (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
@@ -1632,6 +1697,18 @@ void bleTick() {
     return;
   }
   if (bleUi == 2 && (int32_t)(now - bleErrUntil) >= 0) bleUi = 0;
+  // 資料收了一半卻一直等不到結尾 '}'（例如緩衝區滿了）：閒置 1.2 秒後直接當作收齊處理
+  if (!bleConfigPending && bleLen > 0 && now - bleLastWriteAt > 1200) {
+    if (strstr((const char *)bleBuf, "\"ssid\"")) bleConfigPending = true; else bleLen = 0;
+  }
+  // 不會卡在 BLE SETUP：連線中斷超過 4 秒沒存設定；未連線超過 3 分鐘；已連線但 10 分鐘沒活動 → 回到表情畫面
+  // （bleStartedAt 在進入 BLE 模式、連線、每次寫入時更新）
+  uint32_t bleLimit = bleConnected ? 600000UL : 180000UL;
+  if (!bleConfigPending && ((bleDiscAt && !bleConnected && now - bleDiscAt > 4000) || now - bleStartedAt > bleLimit)) {
+    Serial.println("[ble] idle/disconnected without saving -> back to face");
+    bleExit();
+    return;
+  }
   if (!bleConfigPending) return;
 
   char tmp[sizeof(bleBuf)];
@@ -1660,7 +1737,7 @@ void bleTick() {
   prefs.putUChar("prov", 1);
   bleUi = 1;
   bleNotify("SAVED");
-  bleRestartAt = now + 900;     // 讓 SAVED 通知送出去、畫面顯示 WIFI SAVED
+  bleRestartAt = now + 1000;    // 讓 SAVED 通知送出去、畫面顯示 WIFI SAVED，之後重開機直接回到表情畫面（第 0 頁）
   Serial.printf("[ble] config saved (SSID %u bytes, password hidden)\n", (unsigned)ssid.length());
 }
 
@@ -1713,11 +1790,13 @@ String statusJson() {
   j += ",\"remainingSec\":" + String((rem + 999) / 1000);
   j += ",\"durationSec\":" + String(pomoDurMs / 1000) + ",\"editing\":" + (pomoEditing ? "true" : "false") + "}";
   if (ov == OV_SHOW)
-    j += ",\"pendingTask\":{\"taskId\":\"" + jsonEsc(notif.taskId) + "\",\"icon\":\"" + iconName(notif.icon) +
+    j += ",\"pendingTask\":{\"id\":\"" + jsonEsc(notif.taskId) + "\",\"taskId\":\"" + jsonEsc(notif.taskId) + "\",\"icon\":\"" + iconName(notif.icon) +
          "\",\"title\":\"" + jsonEsc(notif.title) + "\",\"subtitle\":\"" + jsonEsc(notif.subtitle) +
          "\",\"requireAck\":" + (notif.requireAck ? "true" : "false") + "}";
   else j += ",\"pendingTask\":null";
-  j += ",\"lastAck\":{\"taskId\":\"" + jsonEsc(lastAck.taskId) + "\",\"action\":\"" + lastAck.action + "\",\"seq\":" + String(lastAck.seq) + "}";
+  j += ",\"lastAck\":{\"id\":\"" + jsonEsc(lastAck.taskId) + "\",\"taskId\":\"" + jsonEsc(lastAck.taskId) + "\",\"action\":\"" + lastAck.action +
+       "\",\"text\":\"" + jsonEsc(lastAck.text) + "\",\"time\":\"" + jsonEsc(lastAck.time) + "\",\"seq\":" + String(lastAck.seq) +
+       ",\"ageSec\":" + String(lastAck.seq ? (millis() - lastAck.atMs) / 1000 : 0) + "}";
   struct tm t;
   if (getTimeValid(t, nullptr)) {
     char b[24];
@@ -1732,7 +1811,16 @@ String statusJson() {
   return j;
 }
 
+void corsHeaders() {
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  server.sendHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  server.sendHeader("Access-Control-Allow-Headers", "Content-Type");
+  server.sendHeader("Access-Control-Allow-Private-Network", "true");
+  server.sendHeader("Access-Control-Max-Age", "600");
+}
+
 void sendJson(int code, const String &body) {
+  corsHeaders();
   server.sendHeader("Cache-Control", "no-store");
   server.send(code, "application/json", body);
 }
@@ -1791,29 +1879,74 @@ void hMood() {
   sendJson(200, "{\"ok\":true}");
 }
 
-void hNotify() {
+// 讀參數：先找 JSON body，再找 query／form 參數；依序嘗試最多 4 個別名
+bool reqStr(const char *k1, const char *k2, const char *k3, const char *k4, String &out, size_t maxLen = 80) {
   String b = server.arg("plain");
+  const char *ks[4] = { k1, k2, k3, k4 };
+  for (int i = 0; i < 4; i++) {
+    const char *k = ks[i];
+    if (!k) continue;
+    String v;
+    if (b.length() && jsonStr(b, k, v, maxLen) && v.length()) { out = v; return true; }
+    if (server.hasArg(k)) {
+      v = server.arg(k); v.trim();
+      if (v.length()) { if (v.length() > maxLen) v = v.substring(0, maxLen); out = v; return true; }
+    }
+  }
+  return false;
+}
+
+bool reqFlag(const char *k1, const char *k2, bool def) {
+  String b = server.arg("plain");
+  bool v = jsonBool(b, k1, jsonBool(b, k2, def));
+  const char *ks[2] = { k1, k2 };
+  for (int i = 0; i < 2; i++) {
+    if (server.hasArg(ks[i])) {
+      String a = server.arg(ks[i]); a.toLowerCase();
+      v = !(a == "0" || a == "false" || a == "no" || a == "off");
+    }
+  }
+  return v;
+}
+
+long reqInt(const char *k1, const char *k2, long def) {
+  String b = server.arg("plain");
+  long v = jsonInt(b, k1, jsonInt(b, k2, def));
+  const char *ks[2] = { k1, k2 };
+  for (int i = 0; i < 2; i++) if (server.hasArg(ks[i])) v = server.arg(ks[i]).toInt();
+  return v;
+}
+
+// POST/GET /notify
+//   title|text|msg|message（必填）、subtitle|sub|body|detail、icon|type（bell|calendar|check|alert|mail|rocket|bolt|bot|chat）、
+//   id|taskId、cb|callbackUrl（此則通知專用回呼網址，沒給就用 NVS 存的 callback）、mood、ack|requireAck（預設 true）、duration|durationMs
+void hNotify() {
   String taskId, icon, title, sub, mood, cb;
-  if (!jsonStr(b, "title", title) || title.length() == 0) { sendErr(400, "title required"); return; }
-  if (!jsonStr(b, "taskId", taskId) || taskId.length() == 0) taskId = String("t") + millis();
+  if (!reqStr("title", "text", "msg", "message", title, 80) || title.length() == 0) { sendErr(400, "title (or text/msg) required"); return; }
+  if (!reqStr("subtitle", "sub", "body", "detail", sub, 60)) {
+    String alt;
+    if (reqStr("text", "msg", "message", nullptr, alt, 60) && alt != title) sub = alt;
+  }
+  if (!reqStr("id", "taskId", "task", nullptr, taskId, 40) || taskId.length() == 0) taskId = String("t") + millis();
   IconKind ik = IC_BELL;
-  if (jsonStr(b, "icon", icon) && !iconFromName(icon, ik)) { sendErr(400, "icon must be bell|check|alert|mail|rocket|bot"); return; }
-  jsonStr(b, "subtitle", sub, 60);
+  if (reqStr("icon", "type", nullptr, nullptr, icon, 16) && !iconFromName(icon, ik)) { sendErr(400, "icon/type must be bell|calendar|check|alert|mail|rocket|bolt|bot|chat"); return; }
   Expr me = EX_CURIOUS;
-  if (jsonStr(b, "mood", mood) && !moodFromName(mood, me)) { sendErr(400, "bad mood"); return; }
-  bool req = jsonBool(b, "requireAck", true);
-  long d = jsonInt(b, "durationMs", req ? 0 : 5000);
+  if (reqStr("mood", nullptr, nullptr, nullptr, mood, 16) && !moodFromName(mood, me)) { sendErr(400, "bad mood"); return; }
+  bool req = reqFlag("requireAck", "ack", true);
+  long d = reqInt("durationMs", "duration", req ? 0 : 5000);
   if (d < 0) d = 0;
   if (d > 3600000) d = 3600000;
-  jsonStr(b, "callbackUrl", cb, 160);
-  if (cb.length() && !cb.startsWith("http://")) { sendErr(400, "callbackUrl must start with http://"); return; }
+  reqStr("cb", "callbackUrl", "callback", nullptr, cb, 160);
+  if (cb.length() && !cb.startsWith("http://")) { sendErr(400, "cb/callbackUrl must start with http://"); return; }
   if (title.length() > 40) title = title.substring(0, 40);
   showNotif(taskId, ik, title, sub, me, req, (uint32_t)d, cb);
-  sendJson(200, "{\"ok\":true,\"taskId\":\"" + jsonEsc(taskId) + "\"}");
+  sendJson(200, "{\"ok\":true,\"id\":\"" + jsonEsc(taskId) + "\",\"taskId\":\"" + jsonEsc(taskId) + "\",\"requireAck\":" + (req ? "true" : "false") +
+                ",\"cb\":" + ((cb.length() || defaultCb.length()) ? "true" : "false") + "}");
 }
 
 void hAck() {
-  sendJson(200, "{\"taskId\":\"" + jsonEsc(lastAck.taskId) + "\",\"action\":\"" + lastAck.action + "\",\"seq\":" + String(lastAck.seq) + "}");
+  sendJson(200, "{\"id\":\"" + jsonEsc(lastAck.taskId) + "\",\"taskId\":\"" + jsonEsc(lastAck.taskId) + "\",\"action\":\"" + lastAck.action +
+                "\",\"text\":\"" + jsonEsc(lastAck.text) + "\",\"time\":\"" + jsonEsc(lastAck.time) + "\",\"seq\":" + String(lastAck.seq) + "}");
 }
 
 String pomoJson() {
@@ -1870,7 +2003,10 @@ void hClear() {
   sendJson(200, "{\"ok\":true}");
 }
 
-void hNotFound() { sendErr(404, "not found"); }
+void hNotFound() {
+  if (server.method() == HTTP_OPTIONS) { corsHeaders(); server.send(204); return; }   // CORS 預檢
+  sendErr(404, "not found");
+}
 
 void registerRoutes() {
   server.on("/", HTTP_GET, hRoot);
@@ -1879,10 +2015,12 @@ void registerRoutes() {
   server.on("/status", HTTP_GET, hStatus);
   server.on("/mood", HTTP_POST, hMood);
   server.on("/notify", HTTP_POST, hNotify);
+  server.on("/notify", HTTP_GET, hNotify);      // 也可用 GET ?title=...&icon=...&id=...&cb=...（curl／瀏覽器網址列測試）
   server.on("/ack", HTTP_GET, hAck);
   server.on("/pomodoro", HTTP_POST, hPomodoro);
   server.on("/pomo", HTTP_POST, hPomodoro);
   server.on("/clear", HTTP_POST, hClear);
+  server.on("/clear", HTTP_GET, hClear);
   server.onNotFound(hNotFound);
 }
 
@@ -1890,7 +2028,7 @@ void registerRoutes() {
 void printHelp() {
   Serial.println(F("單鍵：1=待機 2=開心 3=驚訝 4=愛心 5=愛睏 6=好奇 7=瞇眼 8=眨眼 9=害羞 0=專注"));
   Serial.println(F("      t=示範通知(再按取消) o=OK k=Hold p=下一頁 h=說明"));
-  Serial.println(F("整行：pomo set <min>|play|pause|toggle|reset|edit | wifi <SSID> <PASS> | wifi clear | callback <URL> | callback clear | ble | ap | ip | status"));
+  Serial.println(F("整行：pomo set <min>|play|pause|toggle|reset|edit | wifi <SSID> <PASS> | wifi clear | callback <URL> | callback clear | scan | ble | ap | ip | status"));
 }
 
 void printStatus() {
@@ -1956,6 +2094,10 @@ void handleLine(String line) {
 
   if (cmd == "wifi") {
     if (arg == "clear") { wifiClear(); return; }
+    if (arg == "info") {
+      Serial.printf("[wifi] saved SSID \"%s\" (%u bytes), password %u bytes, status=%d\n", staSsid.c_str(), (unsigned)staSsid.length(), (unsigned)staPass.length(), (int)WiFi.status());
+      return;
+    }
     if (arg.length() == 0) { Serial.println(F("用法：wifi <SSID> <PASS> | wifi <SSID> | wifi clear")); return; }
     int s2 = arg.indexOf(' ');
     String ssid = s2 < 0 ? arg : arg.substring(0, s2);
@@ -1968,6 +2110,8 @@ void handleLine(String line) {
     if (arg == "clear") { defaultCb = ""; prefs.remove("cburl"); Serial.println("[callback] cleared"); }
     else if (arg.startsWith("http://")) { defaultCb = arg; prefs.putString("cburl", arg); Serial.println("[callback] saved"); }
     else Serial.println(F("callback 只支援 http:// 網址；清除用 callback clear"));
+  } else if (cmd == "scan") {
+    wifiScan();
   } else if (cmd == "ble") {
     if (bleMode) bleExit(); else bleStart();
   } else if (cmd == "ap") {
@@ -2064,7 +2208,10 @@ void loop() {
     computeTargets();
     smoothEyes();
     render();
-    if (cbPending) doCallback();
+    if (cbPending) {
+      if (online) doCallback();
+      else if (millis() - lastAck.atMs > 90000UL) { cbPending = false; lastCbCode = -1; Serial.println("[callback] dropped (offline > 90s)"); }
+    }
   }
   delay(1);
 }

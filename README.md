@@ -47,7 +47,7 @@ NVS 仍在 0x9000（0x5000），位址沒變。**注意：**燒完整的 merged.
 - 2.5 秒內連點 3 下以上：害羞（臉頰紅暈＋閃亮小星星）
 - 120 秒沒碰、也沒有遠端事件：愛睏（半閉眼＋漂浮的 z Z z）；任何點擊或遠端事件會用驚訝＋眨眼叫醒
 - 上滑／下滑：循環 驚訝 → 好奇 → 專注
-- 長按約 0.8 秒：示範通知「PR #12 Ready」＋ OK／Hold（沒 Wi-Fi 也能測）
+- 示範通知「PR #12 Ready」＋ OK／Hold：Serial 按 t（沒 Wi-Fi 也能測）；表情頁長按已不再觸發，避免誤觸
 - 12 點鐘小圓點＝Wi-Fi 狀態：暗綠＝已連線、藍色呼吸＝設定 AP 模式、暗琥珀＝連線中、暗灰＝離線
 
 **Page 1 時鐘**：自動 NTP（pool.ntp.org、time.google.com，時區 CST-8），大字 HH:MM、日期（SUN 12/13）、外框秒針光弧。
@@ -172,3 +172,9 @@ curl -X POST http://grokface.local/pomodoro -d '{"seconds":30,"autoStart":true}'
 curl http://grokface.local/status
 ~~~
 LLM 用法：把上面的 curl 當成工具即可，例如使用者說「幫我開始 15 分鐘番茄鐘」→ {"action":"play","minutes":15}；「暫停」→ {"action":"pause"}；查剩餘時間看回應或 GET /status 的 pomodoro.remainingSec。
+
+
+## 區網通知台（tools/notify-console.py，開發中、尚未 commit）
+零相依（只用 Python 標準函式庫）。`python3 tools/notify-console.py --board <板子IP>` → 開 http://localhost:8767/ ，選圖示／輸入文字按「推送到 Grok Face」，後端會 POST 板子的 `/notify` 並自動帶 `cb=http://<本機IP>:8767/callback`；在圓形螢幕按 OK / Hold 後事件即時出現在網頁（另外每 2 秒輪詢 `/status` 當備援）。
+`/notify` 參數（JSON body 或 query 皆可，POST／GET 都行）：`title|text|msg`、`subtitle|sub`、`icon|type`（bell/calendar/check/alert/mail/rocket/bolt/bot/chat）、`id`、`cb`、`ack`、`duration`。回呼 body：`{"id","taskId","action":"ok|hold","text","seq","time"}`。所有 HTTP 端點都有 CORS（`Access-Control-Allow-Origin: *`、處理 OPTIONS）。
+Serial 新指令：`scan`（掃描附近 Wi-Fi）、`wifi info`（顯示已存 SSID，不顯示密碼）。ESP32 只支援 2.4 GHz。

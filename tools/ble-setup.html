@@ -15,6 +15,9 @@
   .card h2{font-size:15px;margin:0 0 10px;color:var(--cyan)}
   button{font:inherit;border:0;border-radius:10px;padding:12px 16px;cursor:pointer;color:#04202b;background:var(--cyan);font-weight:600;width:100%}
   button:disabled{opacity:.4;cursor:not-allowed}
+  #btnSend{font-size:19px;font-weight:800;padding:16px 18px;background:var(--cyan);box-shadow:0 0 0 2px rgba(38,208,255,.35)}
+  #sendStatus.err{color:#ffd0d0;background:#3d1a1a;border:1px solid var(--err);border-radius:10px;padding:8px 10px}
+  #sendStatus.ok{color:var(--ok)}
   button.ghost{background:#222c42;color:var(--fg);font-weight:500}
   label{display:block;font-size:13px;color:var(--mute);margin:12px 0 4px}
   input{width:100%;font:inherit;color:var(--fg);background:#0e1420;border:1px solid var(--line);border-radius:10px;padding:11px 12px}
@@ -59,6 +62,9 @@
 
   <div class="card" id="formCard">
     <h2>步驟 2　填入 Wi-Fi</h2>
+    <p style="margin:0 0 4px">連線狀態：<span id="state2" class="pill">尚未連線</span></p>
+    <p id="notifyWarn" class="warn hide" style="margin:8px 0 0">通知不可用，仍可送出。</p>
+    <form id="wifiForm" autocomplete="off">
     <label for="ssid">Wi-Fi 名稱（SSID）</label>
     <input id="ssid" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="32">
     <label for="pass">Wi-Fi 密碼</label>
@@ -68,7 +74,10 @@
     </div>
     <label for="cburl">Callback 網址（選填，http:// 開頭）</label>
     <input id="cburl" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="http://192.168.1.10:8080/ack" maxlength="160">
-    <p style="margin:16px 0 0"><button id="btnSend" disabled>傳送設定並連線</button></p>
+    <p style="margin:16px 0 0"><button id="btnSend" type="submit" disabled>送出並儲存 Wi-Fi</button></p>
+    <p id="sendHint" class="warn" style="margin:8px 0 0">請先在步驟 1 連線。</p>
+    <p id="sendStatus" role="status" style="margin:8px 0 0;font-size:15px;min-height:1.5em"></p>
+    </form>
     <p class="sub" style="margin:10px 0 0">密碼只會透過藍牙傳給裝置，不會存在這個網頁或瀏覽器裡。</p>
   </div>
 
@@ -92,7 +101,7 @@
   var CFG     = '7b4f0002-9c2a-4c8a-8f3d-1a2b3c4d5e6f';
   var STAT    = '7b4f0003-9c2a-4c8a-8f3d-1a2b3c4d5e6f';
   var $ = function (id) { return document.getElementById(id); };
-  var dev = null, cfgChar = null, statChar = null, waiter = null, saved = false;
+  var dev = null, cfgChar = null, statChar = null, waiter = null, discWaiter = null, saved = false;
 
   function log(msg) {
     var t = new Date().toLocaleTimeString('zh-TW', { hour12: false });
@@ -100,7 +109,9 @@
     el.textContent = (el.textContent === '（尚無）' ? '' : el.textContent + '\n') + t + '  ' + msg;
     el.scrollTop = el.scrollHeight;
   }
-  function setState(text, cls) { var s = $('state'); s.textContent = text; s.className = 'pill' + (cls ? ' ' + cls : ''); }
+  function setState(text, cls) {
+    ['state', 'state2'].forEach(function (id) { var s = $(id); s.textContent = text; s.className = 'pill' + (cls ? ' ' + cls : ''); });
+  }
   function setStat(text, cls) { var s = $('stat'); s.textContent = text; s.className = 'pill' + (cls ? ' ' + cls : ''); }
   function bytes(s) { return new TextEncoder().encode(s).length; }
 
@@ -160,7 +171,8 @@
 
   function onDisconnected() {
     cfgChar = null; statChar = null;
-    $('btnSend').disabled = true;
+    setSendEnabled(false);
+    if (discWaiter) discWaiter();
     if (saved) { setState('已中斷（裝置重開機中）', 'on'); }
     else { setState('已中斷', 'bad'); }
     log('藍牙已中斷');
@@ -192,16 +204,27 @@
       var svc = await server.getPrimaryService(SERVICE);
       step = 'getCharacteristic';
       cfgChar = await svc.getCharacteristic(CFG);
-      statChar = await svc.getCharacteristic(STAT);
-      step = 'startNotifications';
-      await statChar.startNotifications();
-      statChar.addEventListener('characteristicvaluechanged', onStat);
-      step = 'readValue';
-      var first = await statChar.readValue();
-      setStat(new TextDecoder().decode(first));
+      try { statChar = await svc.getCharacteristic(STAT); }
+      catch (e) { statChar = null; log('取不到狀態特徵值（仍可送出）：' + errText(e)); }
+      // 取得 cfgChar 就能送出；通知與讀取失敗都不中斷流程
       setState('已連線：' + (dev.name || 'GrokFace'), 'on');
-      $('btnSend').disabled = false;
+      setSendEnabled(true);
+      setSendStatus('');
+      $('formCard').scrollIntoView({ behavior: 'smooth', block: 'center' });
+      $('ssid').focus();
       log('已連線，可以填 Wi-Fi 了');
+      var notifyOk = true;
+      step = 'startNotifications';
+      try {
+        statChar.addEventListener('characteristicvaluechanged', onStat);
+        await statChar.startNotifications();
+      } catch (e) { notifyOk = false; log('startNotifications 失敗（仍可送出）：' + errText(e)); }
+      step = 'readValue';
+      try {
+        var first = await statChar.readValue();
+        setStat(new TextDecoder().decode(first));
+      } catch (e) { notifyOk = false; log('readValue 失敗（仍可送出）：' + errText(e)); }
+      $('notifyWarn').classList.toggle('hide', notifyOk);
     } catch (e) {
       setState('連線失敗（' + step + '）', 'bad');
       showErr('失敗步驟：' + step, e);
@@ -222,6 +245,8 @@
   function afterRequest(ev, devPromise, label) {
     clearErr();
     saved = false;
+    setSendStatus('');
+    $('notifyWarn').classList.add('hide');
     $('doneCard').classList.add('hide');
     setState('搜尋中…（請看瀏覽器彈出的選單）');
     log(label + '：requestDevice（isTrusted=' + ev.isTrusted + '，hasFocus=' + document.hasFocus() + '）');
@@ -246,39 +271,77 @@
     for (var i = 0; i < data.length; i += 100) { await write(data.slice(i, i + 100)); }
   }
 
-  $('btnSend').addEventListener('click', async function () {
-    var ssid = $('ssid').value.trim(), pass = $('pass').value, cb = $('cburl').value.trim();
-    if (!ssid) { log('請先填 Wi-Fi 名稱'); $('ssid').focus(); return; }
-    if (bytes(ssid) > 32) { log('SSID 超過 32 位元組'); return; }
-    if (bytes(pass) > 63) { log('密碼超過 63 位元組'); return; }
-    if (cb && cb.indexOf('http://') !== 0) { log('Callback 網址必須以 http:// 開頭'); return; }
-    if (!cfgChar) { log('尚未連線'); return; }
-    var data = new TextEncoder().encode(JSON.stringify({ ssid: ssid, pass: pass, cburl: cb }));
-    $('btnSend').disabled = true;
-    try {
-      var result = new Promise(function (resolve, reject) {
-        var timer = setTimeout(function () { waiter = null; reject(new Error('等不到裝置回應（逾時 8 秒）')); }, 8000);
-        waiter = function (v) {
-          if (v === 'SAVED' || v.indexOf('ERROR') === 0) { clearTimeout(timer); waiter = null; resolve(v); }
-        };
-      });
-      log('傳送設定中（' + data.length + ' 位元組，密碼不顯示）');
-      await writeAll(data);
-      var r = await result;
-      if (r === 'SAVED') {
-        saved = true;
-        $('doneCard').classList.remove('hide');
-        $('doneCard').scrollIntoView({ behavior: 'smooth', block: 'center' });
-        log('設定已儲存，裝置即將重開機並連上 Wi-Fi');
-      } else {
-        log('裝置拒絕設定：' + r);
-        $('btnSend').disabled = false;
+  function setSendStatus(text, cls) { var s = $('sendStatus'); s.textContent = text; s.className = cls || ''; }
+  function setSendEnabled(on) {
+    $('btnSend').disabled = !on;
+    $('sendHint').classList.toggle('hide', on);
+  }
+  function sendFail(text) { setSendStatus(text, 'err'); log('送出失敗：' + text); }
+  function markSaved() {
+    saved = true;
+    setSendStatus('已儲存，裝置重開機中', 'ok');
+    $('doneCard').classList.remove('hide');
+    $('doneCard').scrollIntoView({ behavior: 'smooth', block: 'center' });
+    log('設定已儲存，裝置即將重開機並連上 Wi-Fi');
+  }
+
+  // 寫入後等結果：通知 SAVED/ERROR → 1.5 秒後主動 readValue → 10 秒內斷線（視為已儲存並重開機）
+  function waitResult() {
+    return new Promise(function (resolve) {
+      var done = false, timer, readTimer;
+      function finish(r) {
+        if (done) return;
+        done = true;
+        clearTimeout(timer); clearTimeout(readTimer);
+        waiter = null; discWaiter = null;
+        resolve(r);
       }
+      waiter = function (v) {
+        if (v === 'SAVED') finish({ kind: 'saved' });
+        else if (v.indexOf('ERROR') === 0) finish({ kind: 'error', msg: v });
+      };
+      discWaiter = function () { finish({ kind: 'disc' }); };
+      timer = setTimeout(function () { finish({ kind: 'timeout' }); }, 10000);
+      readTimer = setTimeout(function () {
+        if (done || !statChar) return;
+        statChar.readValue().then(function (dv) {
+          var v = new TextDecoder().decode(dv);
+          log('主動讀取裝置狀態：' + v);
+          if (waiter) waiter(v);
+        }, function (e) { log('readValue 失敗：' + errText(e)); });
+      }, 1500);
+    });
+  }
+
+  async function doSend() {
+    var ssid = $('ssid').value.trim(), pass = $('pass').value, cb = $('cburl').value.trim();
+    if (!ssid) { sendFail('請先填 Wi-Fi 名稱'); $('ssid').focus(); return; }
+    if (bytes(ssid) > 32) { sendFail('SSID 超過 32 位元組'); return; }
+    if (bytes(pass) > 63) { sendFail('密碼超過 63 位元組'); return; }
+    if (cb && cb.indexOf('http://') !== 0) { sendFail('Callback 網址必須以 http:// 開頭'); return; }
+    if (!cfgChar) { sendFail('藍牙已中斷，請回步驟 1 重新連線（板子在 BLE SETUP 畫面）'); return; }
+    var data = new TextEncoder().encode(JSON.stringify({ ssid: ssid, pass: pass, cburl: cb }));
+    setSendEnabled(false);
+    setSendStatus('傳送中…');
+    try {
+      log('傳送設定中（' + data.length + ' 位元組，密碼不顯示）');
+      var result = waitResult();
+      try { await writeAll(data); }
+      catch (e) { waiter = null; discWaiter = null; throw e; }
+      log('寫入完成，等待裝置確認');
+      var r = await result;
+      if (r.kind === 'saved') { markSaved(); }
+      else if (r.kind === 'disc') { log('寫入後藍牙斷線，視為已儲存、裝置重開機中'); markSaved(); }
+      else if (r.kind === 'error') { sendFail('裝置拒絕設定：' + r.msg); setSendEnabled(!!cfgChar); }
+      else { sendFail('寫入成功但 10 秒內沒收到裝置確認，請看板子螢幕是否顯示 WIFI OK；不確定可重新送出'); setSendEnabled(!!cfgChar); }
     } catch (e) {
       showErr('傳送失敗', e);
-      $('btnSend').disabled = !cfgChar;
+      sendFail(cfgChar ? '傳送失敗：' + errText(e) : '藍牙已中斷，請回步驟 1 重新連線（板子在 BLE SETUP 畫面）');
+      setSendEnabled(!!cfgChar);
     }
-  });
+  }
+
+  $('wifiForm').addEventListener('submit', function (ev) { ev.preventDefault(); doSend(); });
 
 })();
 </script>
